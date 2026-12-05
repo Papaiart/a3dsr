@@ -1,0 +1,23 @@
+# CMake build trees
+/build/
+/out/
+CMakeUserPresets.json
+
+# Output of the examples and the tests run by hand
+*.wav
+!/tests/assets/*.wav
+
+# Compiled files
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.a
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user

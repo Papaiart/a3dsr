@@ -1,0 +1,61 @@
+/*
+ * A3DSR audio engine
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ */
+/*
+ * How long mixing takes: 64 looping sources moving around the listener, 60 seconds of 48 kHz stereo mixed in
+ * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output.
+ *
+ *   a3dsr_bench
+ */
+#include "a3dsr.h"
+#include <math.h>
+#include <stdio.h>
+#include <time.h>
+
+#define RATE 48000
+#define SOURCES 64
+#define SECONDS 60
+#define STEP (RATE / 100)
+
+static int16_t noise[RATE];
+static a3_source sources[SOURCES];
+static a3_voice voices[SOURCES];
+static int16_t out[STEP * 2];
+
+int main(void)
+{
+    uint32_t seed = 1;
+    for (int i = 0; i < RATE; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        noise[i] = (int16_t)((int32_t)(seed >> 16) - 32768) / 8;
+    }
+    a3_buffer buffer = { noise, RATE, RATE };
+    a3_context ctx;
+    a3_init(&ctx, RATE, sources, voices, SOURCES);
+    for (int i = 0; i < SOURCES; i++) {
+        a3_source_init(&sources[i]);
+        sources[i].buffer = &buffer;
+        sources[i].looping = 1;
+        sources[i].play_count = 1;
+    }
+
+    uint32_t checksum = 0;
+    clock_t start = clock();
+    for (int done = 0; done < RATE * SECONDS; done += STEP) {
+        for (int i = 0; i < SOURCES; i++) {
+            float angle = (float)done / (float)RATE + (float)i;
+            float radius = 2.0f + (float)(i % 8);
+            sources[i].position = a3_vec3_make(radius * cosf(angle), 0.0f, radius * sinf(angle));
+        }
+        a3_mix_s16(&ctx, out, STEP);
+        checksum = checksum * 31u + (uint16_t)out[0] + (uint16_t)out[STEP * 2 - 1];
+    }
+    double seconds = (double)(clock() - start) / CLOCKS_PER_SEC;
+    double voice_seconds = (double)SOURCES * SECONDS;
+    printf("%d sources, %d s of audio: %.3f s to mix (%.1fx real time)\n", SOURCES, SECONDS, seconds,
+           SECONDS / seconds);
+    printf("%.1f us per voice per second of audio: %.4f%% of a core per voice (checksum %08x)\n",
+           seconds * 1e6 / voice_seconds, seconds * 100.0 / voice_seconds, checksum);
+    return 0;
+}
