@@ -5,18 +5,20 @@
 /*
  * A sound flying past the listener, rendered to a WAV file.
  *
- *   a3dsr_flyby <output.wav> [sound.wav]
+ *   a3dsr_flyby [-head] <output.wav> [sound.wav]
  *
  * The source passes from 30 m on the left to 30 m on the right, 2 m in front of the listener, in 8 seconds, at
  * 48 kHz. Like a game, it moves the source every 10 ms and mixes 10 ms of sound at a time. The sound is a
  * generated engine-like buzz, or any WAV file (loaded as mono, looped; at 48 kHz, since this version does not
- * resample yet).
+ * resample yet). With -head it is placed by the head cues (interaural delay and head shadow) instead of panning:
+ * listen with headphones.
  */
 #include "a3dsr.h"
 #include "a3dsr_wav.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 
 #define RATE 48000
 #define SECONDS 8
@@ -69,8 +71,13 @@ static int write_file(const char *path, const int16_t *samples, uint32_t frames)
 
 int main(int argc, char **argv)
 {
+    int head = argc > 1 && strcmp(argv[1], "-head") == 0;
+    if (head) {
+        argc--;
+        argv++;
+    }
     if (argc < 2) {
-        printf("usage: a3dsr_flyby <output.wav> [sound.wav]\n");
+        printf("usage: a3dsr_flyby [-head] <output.wav> [sound.wav]\n");
         return 1;
     }
 
@@ -102,6 +109,7 @@ int main(int argc, char **argv)
     source->looping = 1;
     source->reference_distance = 2.0f; /* full volume up to 2 m, half at 4 m, a fifteenth at 30 m */
     source->play_count = 1;
+    if (head) source->head_cues = A3_HEAD_ALL;
 
     for (int done = 0; done < RATE * SECONDS; done += STEP) {
         float t = (float)done / (float)(RATE * SECONDS);

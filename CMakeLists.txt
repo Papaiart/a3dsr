@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(A3DSR
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "A3DSR - a portable C99 software 3D audio mixer with a WAV loader"
     LANGUAGES C
 )
@@ -51,7 +51,7 @@ if(A3DSR_BUILD_TESTS)
     enable_testing()
     set(A3DSR_TEST_OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/test_output)
     file(MAKE_DIRECTORY ${A3DSR_TEST_OUTPUT})
-    foreach(name distance pan mix wav)
+    foreach(name distance pan mix head wav)
         add_executable(a3dsr_test_${name} tests/test_${name}.c)
         target_link_libraries(a3dsr_test_${name} PRIVATE a3dsr_wav)
         a3dsr_warnings(a3dsr_test_${name})

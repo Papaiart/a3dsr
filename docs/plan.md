@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1. mérföldkő kész** (lásd a végén).
+Állapot: az **1. és a 2. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -215,7 +215,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | # | Tartalom | Állapot |
 |---|---|---|
 | 1 | CMake-projekt, mag (`a3dsr.h/.c`), WAV betöltő és író, mono források távolság szerinti csillapítással és equal-power pánozással, rámpázott erősítés, sztereó `float`/`int16` kimenet; kézzel számolt tesztek; `flyby` példa WAV-kimenettel | **kész** |
-| 2 | ITD/ILD és fejárnyék-szűrő, közeli forrás szűkülő pánozása; Win32 demo waveOut-tal | |
+| 2 | ITD/ILD és fejárnyék-szűrő, forrássugár szerint szűkülő irány; Win32 demo waveOut-tal | **kész** |
 | 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | |
 | 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | |
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | |
@@ -239,3 +239,55 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
   távolság-vágás, 24 bites bájtok, monóra keverés, kitöltő bájt, `data`-méret); mind elbukott, egy kivétellel:
   a float WAV NaN-védelme x64-en nem látszik, mert ott a `(int)NaN` véletlenül 0-ra jön ki int16-ként. A védelem
   marad, más CPU-n kell.
+
+## A 2. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **A közeli forrás szűkülése nem a referenciatávolsághoz kötött, hanem a forrás saját sugarához**
+  (`a3_source.radius`, alapból 0 = pont). A ref távolság játékbeli hangerő-beállítás (egy helikopteré lehet
+  10 m), és ha azon belül szűkülne az irány, 5 m-re jobbra már csak félig szólna jobbról. A sugár viszont a hang
+  fizikai mérete: azon belül a forrás körülvesz, az irány `d / radius` arányban a közép felé fogy (pánozás,
+  ITD, fejárnyék, hátsó tompítás egyaránt).
+- **A fejmodell kiváltja a pánozást, nem rátesz:** a valódi fejnél a túlsó fül mély hangokat szinte ugyanolyan
+  hangosan hall; az equal-power pánozás teljesen oldalra viszont némítja. Fejmodellel ezért mindkét fül √½
+  erősítést kap (középen ugyanolyan hangos, mint pánozva), és csak az ITD és a fejárnyék helyez el.
+- **A fejmodell forrásonként kapcsolható** (`head_cues`: `A3_HEAD_ITD`, `A3_HEAD_SHADOW`, mindkettő), mert
+  hangszórón (és zenénél, UI-hangnál) nem kell. 0 = az 1. mérföldkő pánozása, bájtra ugyanaz (a `bench`
+  ellenőrzőösszege nem változott).
+
+A modell:
+
+- **ITD:** Woodworth-képlet, `(a / c) (θ + sin θ)`, θ = asin |pan|; alapból a = 0,0875 m, c = 343 m/s, így
+  oldalról 0,66 ms (48 kHz-en 31,5 frame). Legfeljebb `A3_MAX_DELAY_FRAMES` = 64 frame.
+- **A késleltetés a forrás saját pufferéből olvas**, két frame között lineárisan interpolálva: nincs
+  késleltetővonal és hozzá memória. Blokkonként egy ablakba (`ctx.window`) gyűjtjük a hang mintáit a kurzor
+  előtti 66 frame-mel együtt; a hang eleje előtt csend, ismétlődő hangnál (ha már körbeért) a vége. A
+  késleltetés az erősítéssel együtt rámpázik, így a forrás átoldalazásakor sem ugrik.
+- **Fejárnyék:** Brown és Duda (1998) egypólusú-egyzérusú polc-szűrője, `(1 + α s / 2ω) / (1 + s / 2ω)`,
+  ω = c / a, bilineáris transzformációval: DC-n az erősítése pontosan 1, Nyquistnél pontosan α. α = 1,05 +
+  0,95 cos(1,2 θ), θ a hang iránya és a fül tengelye közti szög: 2 (+6 dB) szemből, 0,756 elölről, 0,1 (−20 dB)
+  150°-nál. Mivel b0 és b1 α-ban lineáris, α is rámpázik, olcsón.
+- **Hátsó tompítás:** hátulról jövő hangnál mindkét fül α-ja még legfeljebb a felére csökken
+  (`A3_REAR_SHADOW`) – a fülkagyló durva pótléka, hogy elöl és hátul ne szóljon ugyanúgy.
+- **Egyszeri hang vége:** fejmodellel a hang a vége után még pontosan `A3_HEAD_TAIL_FRAMES` (66) frame-ig szól,
+  hogy a késleltetett fül és a szűrők lecsengjenek; a pontos frame miatt a darabolás-függetlenség megmarad.
+- Bekapcsoláskor (és újraindításkor) a szűrők csendből indulnak.
+
+Tesztek (`test_head`, 59 ellenőrzés): a képletek kézzel számolt értékei; egy impulzus 2,5 frame-mel késleltetve
+(fél-fél a két szomszéd frame-ben: 5793, 5793); csend a hang eleje előtt, és az ismétlés vége körbeérés után; a
+késleltetés rámpája egy lineáris jelen, ahol az interpoláció pontos (1,875, 1,25, 0,625, 0), félbeszakítva is;
+a szűrő DC-n (11585) és Nyquistnél minden irányból (11585, 1630, 4382, hátul 2191); a szűrő első válasza
+újrabekapcsoláskor (22296); a farok vége; és bájtra azonos kimenet bármilyen darabolásnál, ismétlődő és egyszeri
+hanggal is. A 17 szándékos hibából mindet elkapják (kettőt csak az utólag írt két teszt: a farok pontos vágását és
+a félbeszakított késleltetés-rámpát).
+
+Mérés (`bench`, 64 mozgó forrás): pánozva ~72 µs, fejmodellel ~440 µs hangonként egy másodpercnyi hangra
+(egy mag 1%-a ~23 hangot kever). A fejmodell még nincs hangolva (rámpa alatt frame-enként hat paraméter, két
+interpolált olvasás, két szűrő): a 7. mérföldkőben.
+
+Win32 demo (`win32_demo/`): felülnézeti térkép, a hang egérrel húzható vagy körbe jár; H a fejmodell módjai
+között vált, R a forrás sugarát (0 / 1 m), a nyilak a fejet fordítják. waveOut, 8 × 10 ms-os puffer, külön
+hangszálon; a vezérlés hármas pufferrel, egyetlen atomi cserével jut át (a 3. mérföldkő pillanatképének
+előfutára). `-selftest` kapcsolóval ablak nélkül, halkan 1,5 másodpercet lejátszik, és egy BMP-be kirajzolja,
+amit az ablak mutatna.

@@ -4,7 +4,8 @@
  */
 /*
  * How long mixing takes: 64 looping sources moving around the listener, 60 seconds of 48 kHz stereo mixed in
- * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output.
+ * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: once panned, once
+ * with every head cue.
  *
  *   a3dsr_bench
  */
@@ -23,14 +24,10 @@ static a3_source sources[SOURCES];
 static a3_voice voices[SOURCES];
 static int16_t out[STEP * 2];
 
-int main(void)
+static a3_buffer buffer = { noise, RATE, RATE };
+
+static void run(const char *name, uint8_t cues)
 {
-    uint32_t seed = 1;
-    for (int i = 0; i < RATE; i++) {
-        seed = seed * 1664525u + 1013904223u;
-        noise[i] = (int16_t)((int32_t)(seed >> 16) - 32768) / 8;
-    }
-    a3_buffer buffer = { noise, RATE, RATE };
     a3_context ctx;
     a3_init(&ctx, RATE, sources, voices, SOURCES);
     for (int i = 0; i < SOURCES; i++) {
@@ -38,6 +35,7 @@ int main(void)
         sources[i].buffer = &buffer;
         sources[i].looping = 1;
         sources[i].play_count = 1;
+        sources[i].head_cues = cues;
     }
 
     uint32_t checksum = 0;
@@ -53,9 +51,20 @@ int main(void)
     }
     double seconds = (double)(clock() - start) / CLOCKS_PER_SEC;
     double voice_seconds = (double)SOURCES * SECONDS;
-    printf("%d sources, %d s of audio: %.3f s to mix (%.1fx real time)\n", SOURCES, SECONDS, seconds,
+    printf("%s: %d sources, %d s of audio: %.3f s to mix (%.1fx real time)\n", name, SOURCES, SECONDS, seconds,
            SECONDS / seconds);
-    printf("%.1f us per voice per second of audio: %.4f%% of a core per voice (checksum %08x)\n",
+    printf("  %.1f us per voice per second of audio: %.4f%% of a core per voice (checksum %08x)\n",
            seconds * 1e6 / voice_seconds, seconds * 100.0 / voice_seconds, checksum);
+}
+
+int main(void)
+{
+    uint32_t seed = 1;
+    for (int i = 0; i < RATE; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        noise[i] = (int16_t)((int32_t)(seed >> 16) - 32768) / 8;
+    }
+    run("panned", 0);
+    run("head cues", A3_HEAD_ALL);
     return 0;
 }
