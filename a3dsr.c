@@ -9,7 +9,7 @@
 #define QUARTER_PI 0.785398163397448f
 #define S16_SCALE 32768.0f /* an int16 sample s is s / 32768: one at gain 1 comes back exactly */
 #define SQRT_HALF 0.707106781186548f
-#define HISTORY A3_HEAD_TAIL_FRAMES /* frames before the cursor in ctx->window: the longest delay, and one more */
+#define FIXED_ONE ((uint64_t)1 << 32) /* a step of one buffer frame, 32.32 */
 
 a3_vec3 a3_vec3_make(float x, float y, float z)
 {
@@ -33,6 +33,7 @@ void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice
     ctx->sample_rate = sample_rate;
     ctx->ramp_frames = sample_rate / 200;
     ctx->speed_of_sound = 343.0f;
+    ctx->doppler_factor = 1.0f;
     ctx->listener.forward = a3_vec3_make(0, 0, -1);
     ctx->listener.up = a3_vec3_make(0, 1, 0);
     ctx->listener.gain = 1.0f;
@@ -51,6 +52,7 @@ void a3_source_init(a3_source *source)
     source->reference_distance = 1.0f;
     source->max_distance = 1000.0f;
     source->rolloff = 1.0f;
+    source->pitch = 1.0f;
 }
 
 float a3_distance_gain(const a3_source *source, float distance)
@@ -114,6 +116,31 @@ float a3_shadow_gain(float ear_cosine)
 }
 
 /* Where the voice's ramp is now (the values of the last frame it mixed). */
+float a3_doppler(const a3_context *ctx, const a3_source *source)
+{
+    const a3_listener *listener = &ctx->listener;
+    float c = ctx->speed_of_sound, f = ctx->doppler_factor;
+    a3_vec3 u = sub(listener->position, source->position); /* from the source to the listener */
+    float length = sqrtf(dot(u, u));
+    if (!(f > 0.0f) || !(c > 0.0f) || !(length > 0.0f)) return 1.0f;
+    float limit = c / f;
+    float source_speed = dot(source->velocity, u) / length, listener_speed = dot(listener->velocity, u) / length;
+    if (source_speed > limit) source_speed = limit;
+    if (listener_speed > limit) listener_speed = limit;
+    float below = c - f * source_speed;
+    if (!(below > 0.0f)) return (float)A3_MAX_STEP; /* coming at the speed of sound */
+    return (c - f * listener_speed) / below;
+}
+
+/* The step after k frames of the voice's ramp, 32.32. */
+static uint64_t ramp_step(const a3_context *ctx, const a3_voice *voice, uint32_t k)
+{
+    if (k >= ctx->ramp_frames || voice->step_start == voice->step_target) return voice->step_target;
+    int64_t delta = (int64_t)voice->step_target - (int64_t)voice->step_start;
+    return (uint64_t)((int64_t)voice->step_start + delta * (int64_t)k / (int64_t)ctx->ramp_frames);
+}
+
+/* Where the voice's ramp is now (the values of the last frame it mixed). */
 static void current_params(const a3_context *ctx, const a3_voice *voice, float *params)
 {
     if (voice->ramp_done >= ctx->ramp_frames) {
@@ -124,14 +151,22 @@ static void current_params(const a3_context *ctx, const a3_voice *voice, float *
     for (int k = 0; k < A3_PARAM_COUNT; k++) params[k] = voice->start[k] + (voice->target[k] - voice->start[k]) * t;
 }
 
-/* What the source asks for now: the gains, delays and head shadows of both ears. */
-static void source_params(const a3_context *ctx, const a3_source *source, float *params)
+/* What the source asks for now: the gains, delays and head shadows of both ears, and the step. */
+static void source_params(const a3_context *ctx, const a3_source *source, float *params, uint64_t *step)
 {
     const a3_listener *listener = &ctx->listener;
     a3_vec3 to = sub(source->position, listener->position);
     float distance = sqrtf(dot(to, to));
     float gain = source->gain * listener->gain * a3_distance_gain(source, distance);
     float pan = a3_listener_pan(listener, source->position), behind = 0.0f;
+
+    uint32_t rate = source->buffer->sample_rate ? source->buffer->sample_rate : ctx->sample_rate;
+    double speed = (double)rate / (double)ctx->sample_rate * (source->pitch > 0.0f ? source->pitch : 1.0f) *
+                   a3_doppler(ctx, source);
+    if (!(speed >= A3_MIN_STEP)) speed = A3_MIN_STEP;
+    if (speed > A3_MAX_STEP) speed = A3_MAX_STEP;
+    *step = (uint64_t)(speed * 4294967296.0 + 0.5);
+
     if (source->head_cues & A3_HEAD_SHADOW) {
         float lengths = sqrtf(dot(to, to) * dot(listener->forward, listener->forward));
         float ahead = lengths > 0.0f ? dot(to, listener->forward) / lengths : 0.0f;
@@ -182,15 +217,19 @@ static void prepare_voice(a3_context *ctx, int i)
     voice->head_cues = source->head_cues;
 
     float params[A3_PARAM_COUNT];
-    source_params(ctx, source, params);
+    uint64_t step;
+    source_params(ctx, source, params, &step);
     if (!voice->started) { /* a sound that starts now starts where it is: no ramp up from silence */
         voice->started = 1;
         memcpy(voice->start, params, sizeof params);
         memcpy(voice->target, params, sizeof params);
+        voice->step_start = voice->step_target = step;
         voice->ramp_done = ctx->ramp_frames;
-    } else if (memcmp(params, voice->target, sizeof params) != 0) {
+    } else if (memcmp(params, voice->target, sizeof params) != 0 || step != voice->step_target) {
         current_params(ctx, voice, voice->start);
+        voice->step_start = ramp_step(ctx, voice, voice->ramp_done);
         memcpy(voice->target, params, sizeof params);
+        voice->step_target = step;
         voice->ramp_done = 0;
     }
 }
@@ -220,25 +259,26 @@ static void mix_constant(const int16_t *samples, float left, float right, float 
     }
 }
 
-/* Mixes frames (up to A3_BLOCK_FRAMES) of one panned voice into the accumulator, advancing, looping or finishing
-   it. */
+/* Mixes frames (up to A3_BLOCK_FRAMES) of one panned voice playing one buffer frame per output frame into the
+   accumulator, advancing, looping or finishing it. */
 static void mix_panned(const a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
 {
     const a3_buffer *buffer = source->buffer;
+    uint64_t cursor = voice->position >> 32;
     int done = 0;
     while (done < frames) {
-        if (voice->cursor >= buffer->frame_count) { /* the end, or a shorter buffer swapped in */
+        if (cursor >= buffer->frame_count) { /* the end, past it from the reading path, or a shorter buffer */
             if (!source->looping) {
                 voice->finished = 1;
-                return;
+                break;
             }
-            voice->cursor = 0;
+            cursor %= buffer->frame_count;
             voice->wrapped = 1;
         }
-        uint32_t left_in_buffer = buffer->frame_count - voice->cursor;
+        uint32_t left_in_buffer = buffer->frame_count - (uint32_t)cursor;
         int run = frames - done;
         if ((uint32_t)run > left_in_buffer) run = (int)left_in_buffer;
-        const int16_t *samples = buffer->samples + voice->cursor;
+        const int16_t *samples = buffer->samples + cursor;
         float *out = mix + done * 2;
 
         int ramped = 0;
@@ -251,45 +291,53 @@ static void mix_panned(const a3_context *ctx, const a3_source *source, a3_voice 
         if (run > ramped && (left != 0.0f || right != 0.0f))
             mix_constant(samples + ramped, left, right, out + ramped * 2, run - ramped);
 
-        voice->cursor += (uint32_t)run;
+        cursor += (uint32_t)run;
         done += run;
     }
-    if (voice->cursor >= buffer->frame_count && !source->looping) voice->finished = 1;
+    if (cursor >= buffer->frame_count && !source->looping) voice->finished = 1;
+    voice->position = cursor << 32;
 }
 
-/* Fills ctx->window with the voice's samples from HISTORY frames before its cursor to frames after it: silence
-   before the first frame (unless a loop has gone round) and after the last (unless it loops). */
-static void fill_window(a3_context *ctx, const a3_source *source, const a3_voice *voice, int frames)
+/* Fills ctx->window with `frames` of the buffer's frames from frame `first` on: silence before the first frame
+   (unless a loop has gone round) and after the last (unless it loops). */
+static void fill_window(a3_context *ctx, const a3_source *source, const a3_voice *voice, int64_t first, int frames)
 {
     const a3_buffer *buffer = source->buffer;
-    int64_t count = buffer->frame_count, at = (int64_t)voice->cursor - HISTORY;
-    if (at < 0 && source->looping && voice->wrapped) at = (at % count + count) % count;
-    for (int i = 0; i < HISTORY + frames; i++) {
+    int64_t count = buffer->frame_count, at = first;
+    if (source->looping && (at >= count || (at < 0 && voice->wrapped))) at = (at % count + count) % count;
+    for (int i = 0; i < frames; i++) {
         ctx->window[i] = at >= 0 && at < count ? (float)buffer->samples[at] * (1.0f / S16_SCALE) : 0.0f;
         if (++at == count && source->looping) at = 0;
     }
 }
 
-/* The window's sample delay frames before frame i, between two frames. */
-static float delayed(const float *window, int i, float delay)
+/* The window read at offset (32.32 frames from its first), between two frames. The fraction is taken from the
+   fixed-point offset, so it does not depend on where the window starts. */
+static float read_window(const float *window, uint64_t offset)
 {
-    if (delay < 0.0f) delay = 0.0f;
-    if (delay > (float)A3_MAX_DELAY_FRAMES) delay = (float)A3_MAX_DELAY_FRAMES;
-    int whole = (int)delay;
-    float part = delay - (float)whole;
-    const float *at = window + HISTORY + i - whole;
-    return at[0] * (1.0f - part) + at[-1] * part;
+    const float *at = window + (offset >> 32);
+    float part = (float)((uint32_t)offset >> 8) * (1.0f / 16777216.0f);
+    return at[0] + (at[1] - at[0]) * part;
+}
+
+/* A delay of `frames` output frames at a step, in buffer frames, 32.32. */
+static uint64_t delay_at_step(float frames, uint64_t step)
+{
+    if (!(frames > 0.0f)) return 0;
+    if (frames > (float)A3_MAX_DELAY_FRAMES) frames = (float)A3_MAX_DELAY_FRAMES;
+    return (uint64_t)((double)frames * (double)step);
 }
 
 /*
- * The head-cue voices, one variant per set of cues: ITD reads each ear at its own delay, SHADOW runs each ear
- * through its head shadow filter. The filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a,
- * through the bilinear transform: y = b0 x + b1 x1 - a1 y1 with g = rate a / c, b0 = (1 + alpha g) / (1 + g),
- * b1 = (1 - alpha g) / (1 + g), a1 = (1 - g) / (1 + g). Its gain is 1 at DC and alpha at Nyquist; b0 and b1 are
- * linear in alpha, so alpha ramps like the gains.
+ * The voices that read between frames: a step other than 1, or head cues. One variant per set of head cues: ITD
+ * reads each ear at its own delay (times the step, in buffer frames), SHADOW runs each ear through its head shadow
+ * filter. The filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a, through the bilinear
+ * transform: y = b0 x + b1 x1 - a1 y1 with g = rate a / c, b0 = (1 + alpha g) / (1 + g), b1 = (1 - alpha g) /
+ * (1 + g), a1 = (1 - g) / (1 + g). Its gain is 1 at DC and alpha at Nyquist; b0 and b1 are linear in alpha, so
+ * alpha ramps like the gains. Frame i plays at ctx->positions[i]; origin is where ctx->window starts, 32.32.
  */
-#define HEAD_VARIANT(name, ITD, SHADOW)                                                                              \
-    static void name(const a3_context *ctx, a3_voice *voice, float *mix, int frames)                               \
+#define GENERAL_VARIANT(name, ITD, SHADOW)                                                                           \
+    static void name(const a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin)               \
     {                                                                                                              \
         float inv_ramp = ctx->ramp_frames ? 1.0f / (float)ctx->ramp_frames : 0.0f;                                 \
         float g = (float)ctx->sample_rate * ctx->listener.head_radius / ctx->speed_of_sound;                       \
@@ -297,22 +345,34 @@ static float delayed(const float *window, int i, float delay)
         float in_left = voice->filter[0], out_left = voice->filter[1];                                             \
         float in_right = voice->filter[2], out_right = voice->filter[3];                                           \
         const float *window = ctx->window;                                                                         \
-        (void)b_one; (void)b_alpha; (void)a1; (void)window;                                                        \
+        uint32_t k = voice->ramp_done;                                                                             \
+        /* the delays once the ramp is over, worked out once */                                                    \
+        uint64_t still_left = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_LEFT], voice->step_target) : 0;     \
+        uint64_t still_right = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_RIGHT], voice->step_target) : 0;   \
+        (void)b_one; (void)b_alpha; (void)a1; (void)still_left; (void)still_right;                                 \
         for (int i = 0; i < frames; i++) {                                                                         \
             const float *p = voice->target;                                                                        \
             float ramped[A3_PARAM_COUNT];                                                                          \
-            if (voice->ramp_done < ctx->ramp_frames) {                                                             \
-                float t = (float)(++voice->ramp_done) * inv_ramp;                                                  \
-                for (int k = 0; k < A3_PARAM_COUNT; k++)                                                           \
-                    ramped[k] = voice->start[k] + (voice->target[k] - voice->start[k]) * t;                        \
+            int ramping = k < ctx->ramp_frames;                                                                    \
+            if (ramping) {                                                                                         \
+                float t = (float)(++k) * inv_ramp;                                                                 \
+                for (int j = 0; j < A3_PARAM_COUNT; j++)                                                           \
+                    ramped[j] = voice->start[j] + (voice->target[j] - voice->start[j]) * t;                        \
                 p = ramped;                                                                                        \
             }                                                                                                      \
+            uint64_t at = (uint64_t)((int64_t)ctx->positions[i] - origin);                                         \
             float left, right;                                                                                     \
             if (ITD) {                                                                                             \
-                left = delayed(window, i, p[A3_PARAM_DELAY_LEFT]);                                                 \
-                right = delayed(window, i, p[A3_PARAM_DELAY_RIGHT]);                                               \
+                uint64_t delay_left = still_left, delay_right = still_right;                                       \
+                if (ramping) {                                                                                     \
+                    uint64_t step = ctx->positions[i + 1] - ctx->positions[i]; /* this frame's step */            \
+                    delay_left = delay_at_step(p[A3_PARAM_DELAY_LEFT], step);                                      \
+                    delay_right = delay_at_step(p[A3_PARAM_DELAY_RIGHT], step);                                    \
+                }                                                                                                  \
+                left = read_window(window, at - delay_left);                                                       \
+                right = read_window(window, at - delay_right);                                                     \
             } else {                                                                                               \
-                left = right = window[HISTORY + i];                                                                \
+                left = right = read_window(window, at);                                                            \
             }                                                                                                      \
             if (SHADOW) {                                                                                          \
                 float shadow_l = p[A3_PARAM_SHADOW_LEFT] * b_alpha, shadow_r = p[A3_PARAM_SHADOW_RIGHT] * b_alpha; \
@@ -331,39 +391,103 @@ static float delayed(const float *window, int i, float delay)
         voice->filter[2] = in_right;                                                                               \
         voice->filter[3] = out_right;                                                                              \
     }
-HEAD_VARIANT(mix_head_itd, 1, 0)
-HEAD_VARIANT(mix_head_shadow, 0, 1)
-HEAD_VARIANT(mix_head_all, 1, 1)
-#undef HEAD_VARIANT
+GENERAL_VARIANT(mix_read, 0, 0)
+GENERAL_VARIANT(mix_read_itd, 1, 0)
+GENERAL_VARIANT(mix_read_shadow, 0, 1)
+GENERAL_VARIANT(mix_read_all, 1, 1)
+#undef GENERAL_VARIANT
 
-/* Mixes frames (up to A3_BLOCK_FRAMES) of one head-cue voice. A non-looping one plays A3_HEAD_TAIL_FRAMES past its
-   last frame, exactly, so where it stops does not depend on how the mixing is split. */
-static void mix_head(a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
+/*
+ * Mixes frames (up to A3_BLOCK_FRAMES) of one voice that reads between frames. First it works out where each frame
+ * plays (ctx->positions) and how many frames there are to play: a non-looping voice stops right after its last
+ * buffer frame, or with head cues after exactly A3_HEAD_TAIL_FRAMES more output frames, so where it stops does not
+ * depend on how the mixing is split. Then it fills the window with the buffer frames those positions (and the
+ * delayed ear) read, and mixes.
+ */
+static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
 {
-    uint32_t count = source->buffer->frame_count;
-    if (!source->looping) {
-        uint32_t end = count + A3_HEAD_TAIL_FRAMES;
-        if (voice->cursor >= end) {
-            voice->finished = 1;
-            return;
+    uint64_t end = (uint64_t)source->buffer->frame_count << 32;
+    if (source->looping && voice->position >= end) { /* gone round in the last block, or a shorter buffer swapped in */
+        voice->position %= end;
+        voice->wrapped = 1;
+    }
+    int head = (voice->head_cues & A3_HEAD_ALL) != 0;
+    uint64_t position = voice->position;
+    uint32_t k = voice->ramp_done, ramp = ctx->ramp_frames;
+
+    /* The step ramp, step(k) = start + delta * k / ramp as ramp_step has it (rounded towards zero), walked frame by
+       frame without dividing: the quotient and remainder of |delta| * k / ramp grow by those of |delta| / ramp. */
+    uint64_t step = voice->step_target, magnitude = 0, quotient = 0, remainder = 0, add_quotient = 0, add_remainder = 0;
+    int walking = k < ramp && voice->step_start != voice->step_target;
+    int down = voice->step_target < voice->step_start;
+    if (walking) {
+        magnitude = down ? voice->step_start - voice->step_target : voice->step_target - voice->step_start;
+        quotient = magnitude * k / ramp;
+        remainder = magnitude * k % ramp;
+        add_quotient = magnitude / ramp;
+        add_remainder = magnitude % ramp;
+    }
+    int n = 0;
+    for (; n < frames; n++) {
+        if (!source->looping && position >= end) {
+            /* past the end: only silence is left (stopping here saves the work), or the head cues' tail */
+            if (!head || voice->tail >= A3_HEAD_TAIL_FRAMES) break;
+            voice->tail++;
         }
-        if ((uint32_t)frames > end - voice->cursor) frames = (int)(end - voice->cursor);
-    } else if (voice->cursor >= count) { /* a shorter buffer swapped in */
-        voice->cursor %= count;
-        voice->wrapped = 1;
+        ctx->positions[n] = position;
+        if (k < ramp) {
+            k++;
+            if (walking) {
+                quotient += add_quotient;
+                remainder += add_remainder;
+                if (remainder >= ramp) {
+                    remainder -= ramp;
+                    quotient++;
+                }
+                step = down ? voice->step_start - quotient : voice->step_start + quotient;
+            }
+        } else {
+            step = voice->step_target;
+        }
+        position += step;
     }
-    fill_window(ctx, source, voice, frames);
-    switch (voice->head_cues & A3_HEAD_ALL) {
-    case A3_HEAD_ITD: mix_head_itd(ctx, voice, mix, frames); break;
-    case A3_HEAD_SHADOW: mix_head_shadow(ctx, voice, mix, frames); break;
-    default: mix_head_all(ctx, voice, mix, frames); break;
+    ctx->positions[n] = position;
+
+    if (n > 0) {
+        /* the window: from the longest delay before the first frame to a frame after the last */
+        uint64_t longest = 0;
+        if (voice->head_cues & A3_HEAD_ITD) {
+            float most = 0.0f;
+            for (int j = A3_PARAM_DELAY_LEFT; j <= A3_PARAM_DELAY_RIGHT; j++) {
+                if (voice->start[j] > most) most = voice->start[j];
+                if (voice->target[j] > most) most = voice->target[j];
+            }
+            uint64_t fastest = voice->step_start > voice->step_target ? voice->step_start : voice->step_target;
+            longest = (delay_at_step(most, fastest) >> 32) + 1;
+        }
+        int64_t first = (int64_t)(ctx->positions[0] >> 32) - (int64_t)longest;
+        int64_t last = (int64_t)(ctx->positions[n - 1] >> 32) + 1;
+        fill_window(ctx, source, voice, first, (int)(last - first + 1));
+        int64_t origin = first * (int64_t)FIXED_ONE;
+        switch (voice->head_cues & A3_HEAD_ALL) {
+        case 0: mix_read(ctx, voice, mix, n, origin); break;
+        case A3_HEAD_ITD: mix_read_itd(ctx, voice, mix, n, origin); break;
+        case A3_HEAD_SHADOW: mix_read_shadow(ctx, voice, mix, n, origin); break;
+        default: mix_read_all(ctx, voice, mix, n, origin); break;
+        }
     }
-    voice->cursor += (uint32_t)frames;
-    if (source->looping && voice->cursor >= count) {
-        voice->cursor %= count;
-        voice->wrapped = 1;
-    }
-    if (!source->looping && voice->cursor >= count + A3_HEAD_TAIL_FRAMES) voice->finished = 1;
+
+    voice->ramp_done = k;
+    voice->position = position; /* a loop's position comes back round at the start of the next block */
+    if (!source->looping && (head ? voice->tail >= A3_HEAD_TAIL_FRAMES : position >= end)) voice->finished = 1;
+}
+
+/* A voice plays the plain way while its step is exactly 1 for the whole block, it is at a whole frame and it has
+   no head cues. */
+static int plain(const a3_context *ctx, const a3_voice *voice)
+{
+    int one = voice->step_target == FIXED_ONE && (voice->step_start == FIXED_ONE || voice->ramp_done >= ctx->ramp_frames);
+    return one && (uint32_t)voice->position == 0 && !(voice->head_cues & A3_HEAD_ALL);
 }
 
 /* Mixes one block of every playing voice into ctx->mix, in source order. */
@@ -373,15 +497,16 @@ static void mix_block(a3_context *ctx, int frames)
     for (int i = 0; i < ctx->source_count; i++) {
         a3_voice *voice = &ctx->voices[i];
         if (voice->play_count == 0 || voice->finished) continue;
-        if (voice->head_cues & A3_HEAD_ALL)
-            mix_head(ctx, &ctx->sources[i], voice, ctx->mix, frames);
-        else
+        if (plain(ctx, voice))
             mix_panned(ctx, &ctx->sources[i], voice, ctx->mix, frames);
+        else
+            mix_general(ctx, &ctx->sources[i], voice, ctx->mix, frames);
     }
 }
 
 static void prepare(a3_context *ctx)
 {
+    if (ctx->ramp_frames > A3_MAX_RAMP_FRAMES) ctx->ramp_frames = A3_MAX_RAMP_FRAMES;
     for (int i = 0; i < ctx->source_count; i++) prepare_voice(ctx, i);
 }
 

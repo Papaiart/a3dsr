@@ -30,6 +30,17 @@
  *   sound and the ear: 2 (+6 dB) facing it, 0.756 from straight ahead, 0.1 (-20 dB) at 150 degrees. A sound
  *   behind also loses up to half its high frequencies in both ears (A3_REAR_SHADOW), the pinna's part.
  * Without head cues (0, the default) a source is panned with equal power, for speakers.
+ *
+ * Playback speed: a voice moves through its buffer by a step per output frame, (buffer rate / output rate) *
+ * pitch * Doppler, held in 32.32 fixed point (exact, so a long sound never drifts) and clamped to
+ * [A3_MIN_STEP, A3_MAX_STEP]. Each frame plays at its position, read linearly between two buffer frames, then
+ * moves on by its step; a change of step slides with the ramp. A voice with a step of exactly 1, at a whole
+ * frame and without head cues, is mixed the plain way, without reading between frames. With head cues the
+ * delayed ear reads delay * step buffer frames back.
+ *
+ * Doppler, as in OpenAL: with u the unit direction from the source to the listener, the step is scaled by
+ * (c - f * listener.velocity . u) / (c - f * source.velocity . u), c = speed_of_sound, f = doppler_factor. The
+ * speeds along u are held at most c / f. Sources and listeners that do not move (velocity 0) get none.
  */
 
 #include <stdint.h>
@@ -40,11 +51,16 @@
    filters play out. */
 #define A3_HEAD_TAIL_FRAMES (A3_MAX_DELAY_FRAMES + 2)
 #define A3_REAR_SHADOW 0.5f /* the high frequencies a sound right behind loses, on top of the head shadow */
+#define A3_MIN_STEP (1.0 / 16.0) /* the slowest a voice plays through its buffer: four octaves down */
+#define A3_MAX_STEP 4.0          /* the fastest: two octaves up */
+#define A3_MAX_RAMP_FRAMES (1u << 20) /* the longest ramp: 21 s at 48 kHz; longer ones are held to it */
+/* the context's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
+#define A3_WINDOW_FRAMES ((A3_BLOCK_FRAMES + A3_MAX_DELAY_FRAMES) * 4 + 4)
 
 typedef struct { float x, y, z; } a3_vec3;
 
-/* Mono 16-bit PCM. In this version its sample_rate must equal the context's: it is played one frame per output
-   frame (resampling comes with Doppler). */
+/* Mono 16-bit PCM at any sample rate: it is resampled to the context's (0 is taken as the context's). At most
+   2^31 frames. */
 typedef struct {
     const int16_t *samples;
     uint32_t frame_count;
@@ -78,6 +94,10 @@ typedef struct {
        centre as distance / radius (pan, head cues and all), so a sound passing through the head does not jump
        from one ear to the other. 0 (the default) is a point. */
     float radius;
+    /* Playback speed: 2 plays an octave up and twice as fast. 0 or below is taken as 1, so a zeroed source plays
+       as recorded. a3_source_init sets 1. */
+    float pitch;
+    a3_vec3 velocity;         /* metres per second, for Doppler; 0 = still */
     uint8_t head_cues;        /* A3_HEAD_ITD | A3_HEAD_SHADOW, for headphones; 0 = equal-power panning */
     uint8_t looping;          /* 1: start again from the first frame after the last */
     /* 0 = stopped. Any other value plays the buffer; changing it to another non-zero value (add one) starts it
@@ -95,7 +115,10 @@ enum {
 /* The mixer's state for one source. Zero it once (a3_init does); after that only the mixer writes it. */
 typedef struct {
     uint32_t play_count; /* the source's play_count this voice is playing; 0 = none */
-    uint32_t cursor;     /* the next frame of the buffer (past its end in a head-cue tail) */
+    /* where the next frame plays in the buffer, 32.32 fixed point (past its end in a head-cue tail) */
+    uint64_t position;
+    uint64_t step_start, step_target; /* the step per output frame, 32.32, ramping like the parameters */
+    uint32_t tail;       /* head cues, not looping: frames played past the end of the buffer */
     uint8_t finished;    /* a non-looping buffer has played to its end */
     uint8_t started;     /* the parameters have been set: the next change ramps to its new values */
     uint8_t wrapped;     /* a looping buffer has gone round: the delayed ear reads its end, not silence */
@@ -111,29 +134,36 @@ typedef struct {
     a3_vec3 forward, up; /* need not be unit length; right is forward x up */
     float gain;          /* the master gain, 1 = as it is */
     float head_radius;   /* metres, for the head cues; a3_init sets 0.0875 */
+    a3_vec3 velocity;    /* metres per second, for Doppler; 0 = still */
 } a3_listener;
 
 typedef struct {
     uint32_t sample_rate;
     /* How many frames a change of gain takes to slide to its new value, so moving sources do not click
-       (zipper noise). a3_init sets sample_rate / 200 (5 ms); 0 or 1 jumps at once. */
+       (zipper noise). a3_init sets sample_rate / 200 (5 ms); 0 or 1 jumps at once; at most
+       A3_MAX_RAMP_FRAMES. */
     uint32_t ramp_frames;
     float speed_of_sound; /* metres per second; a3_init sets 343 */
+    float doppler_factor; /* 1 = as physics has it, 0 = no Doppler; a3_init sets 1 */
     a3_listener listener;
     a3_source *sources;
     a3_voice *voices;
     int source_count;
     float mix[A3_BLOCK_FRAMES * 2]; /* the accumulator, interleaved left, right */
-    float window[A3_HEAD_TAIL_FRAMES + A3_BLOCK_FRAMES]; /* a head-cue voice's samples, with the frames before */
+    /* scratch for the voices that read between frames: their buffer's samples around the block, and where each
+       frame plays */
+    float window[A3_WINDOW_FRAMES];
+    uint64_t positions[A3_BLOCK_FRAMES + 1]; /* and where the frame after the last would play */
 } a3_context;
 
 /* Sets up a context for output at sample_rate, mixing source_count sources with their voices (both arrays the
    caller's, source_count long). Zeroes the voices; the sources are left as they are. The listener starts at
-   the origin, looking down -Z, gain 1, with a head of radius 0.0875 m; sound travels at 343 m/s. */
+   the origin, looking down -Z, gain 1, with a head of radius 0.0875 m, still; sound travels at 343 m/s, with
+   a Doppler factor of 1. */
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count);
 
-/* A stopped source with gain 1, the inverse model with reference 1, max 1000 and rolloff 1, at the origin: a
-   point, panned with equal power. */
+/* A stopped source with gain 1, pitch 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
+   the origin: a point, panned with equal power. */
 void a3_source_init(a3_source *source);
 
 /* Mixes frames frames of every source into out: frames * 2 samples, interleaved left, right. The float output
@@ -163,6 +193,10 @@ float a3_itd_frames(const a3_context *ctx, float pan);
 /* Brown and Duda's head shadow: the gain of the high frequencies at an ear, for a sound whose direction makes
    an angle with the ear's axis (pointing out of that ear) of cosine ear_cosine: 1.05 + 0.95 cos(1.2 theta). */
 float a3_shadow_gain(float ear_cosine);
+
+/* How much faster the source sounds to the listener because of their motion (1 = no change), before the
+   clamping of the step. */
+float a3_doppler(const a3_context *ctx, const a3_source *source);
 
 a3_vec3 a3_vec3_make(float x, float y, float z);
 

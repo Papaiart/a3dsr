@@ -4,8 +4,9 @@
  */
 /*
  * How long mixing takes: 64 looping sources moving around the listener, 60 seconds of 48 kHz stereo mixed in
- * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: once panned, once
- * with every head cue.
+ * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: panned; panned with
+ * Doppler (each voice's speed changing every call, so it reads between frames and its step ramps); and with
+ * every head cue.
  *
  *   a3dsr_bench
  */
@@ -26,7 +27,7 @@ static int16_t out[STEP * 2];
 
 static a3_buffer buffer = { noise, RATE, RATE };
 
-static void run(const char *name, uint8_t cues)
+static void run(const char *name, uint8_t cues, int doppler)
 {
     a3_context ctx;
     a3_init(&ctx, RATE, sources, voices, SOURCES);
@@ -45,6 +46,8 @@ static void run(const char *name, uint8_t cues)
             float angle = (float)done / (float)RATE + (float)i;
             float radius = 2.0f + (float)(i % 8);
             sources[i].position = a3_vec3_make(radius * cosf(angle), 0.0f, radius * sinf(angle));
+            if (doppler) /* round the listener and in and out: a speed towards it that keeps changing */
+                sources[i].velocity = a3_vec3_make(-radius * sinf(angle), 0.0f, radius * cosf(angle) + 5.0f);
         }
         a3_mix_s16(&ctx, out, STEP);
         checksum = checksum * 31u + (uint16_t)out[0] + (uint16_t)out[STEP * 2 - 1];
@@ -64,7 +67,8 @@ int main(void)
         seed = seed * 1664525u + 1013904223u;
         noise[i] = (int16_t)((int32_t)(seed >> 16) - 32768) / 8;
     }
-    run("panned", 0);
-    run("head cues", A3_HEAD_ALL);
+    run("panned", 0, 0);
+    run("panned with Doppler", 0, 1);
+    run("head cues", A3_HEAD_ALL, 0);
     return 0;
 }

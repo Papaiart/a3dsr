@@ -5,13 +5,14 @@
 /*
  * A sound flying past the listener, rendered to a WAV file.
  *
- *   a3dsr_flyby [-head] <output.wav> [sound.wav]
+ *   a3dsr_flyby [-head] [-speed <m/s>] <output.wav> [sound.wav]
  *
- * The source passes from 30 m on the left to 30 m on the right, 2 m in front of the listener, in 8 seconds, at
- * 48 kHz. Like a game, it moves the source every 10 ms and mixes 10 ms of sound at a time. The sound is a
- * generated engine-like buzz, or any WAV file (loaded as mono, looped; at 48 kHz, since this version does not
- * resample yet). With -head it is placed by the head cues (interaural delay and head shadow) instead of panning:
- * listen with headphones.
+ * The source passes from 30 m on the left to 30 m on the right, 2 m in front of the listener, at 7.5 m/s (8
+ * seconds) or the speed given, with its velocity set, so its pitch drops as it goes by (Doppler): at 30 m/s, by
+ * about a sixth. Like a game, it moves the source every 10 ms and mixes 10 ms of sound at a time, at 48 kHz. The
+ * sound is a generated engine-like buzz, or any WAV file (loaded as mono, looped, resampled from its own rate).
+ * With -head it is placed by the head cues (interaural delay and head shadow) instead of panning: listen with
+ * headphones.
  */
 #include "a3dsr.h"
 #include "a3dsr_wav.h"
@@ -21,11 +22,12 @@
 #include <string.h>
 
 #define RATE 48000
-#define SECONDS 8
+#define MAX_SECONDS 16
 #define STEP (RATE / 100) /* 10 ms */
+#define PASS 60.0f        /* metres, from -30 to 30 */
 
 static int16_t buzz[RATE / 50]; /* 50 Hz: whole periods loop without a click */
-static int16_t output[RATE * SECONDS * 2];
+static int16_t output[RATE * MAX_SECONDS * 2];
 
 static void make_buzz(void)
 {
@@ -71,15 +73,27 @@ static int write_file(const char *path, const int16_t *samples, uint32_t frames)
 
 int main(int argc, char **argv)
 {
-    int head = argc > 1 && strcmp(argv[1], "-head") == 0;
-    if (head) {
+    int head = 0;
+    float speed = 7.5f;
+    while (argc > 1 && argv[1][0] == '-') {
+        if (strcmp(argv[1], "-head") == 0) {
+            head = 1;
+        } else if (strcmp(argv[1], "-speed") == 0 && argc > 2) {
+            speed = (float)atof(argv[2]);
+            argc--;
+            argv++;
+        } else {
+            break;
+        }
         argc--;
         argv++;
     }
-    if (argc < 2) {
-        printf("usage: a3dsr_flyby [-head] <output.wav> [sound.wav]\n");
+    if (argc < 2 || !(speed >= PASS / MAX_SECONDS)) {
+        printf("usage: a3dsr_flyby [-head] [-speed <m/s, at least %.2f>] <output.wav> [sound.wav]\n",
+               PASS / MAX_SECONDS);
         return 1;
     }
+    int frames = (int)(PASS / speed * RATE) / STEP * STEP;
 
     a3_buffer sound = { buzz, RATE / 50, RATE };
     a3_wav wav = { 0 };
@@ -92,8 +106,6 @@ int main(int argc, char **argv)
             return 1;
         }
         free(data);
-        if (wav.sample_rate != RATE)
-            printf("note: %s is %u Hz, played at %d Hz (no resampling yet)\n", argv[2], wav.sample_rate, RATE);
         sound = wav.buffer;
     } else {
         make_buzz();
@@ -110,24 +122,28 @@ int main(int argc, char **argv)
     source->reference_distance = 2.0f; /* full volume up to 2 m, half at 4 m, a fifteenth at 30 m */
     source->play_count = 1;
     if (head) source->head_cues = A3_HEAD_ALL;
+    source->velocity = a3_vec3_make(speed, 0.0f, 0.0f);
 
-    for (int done = 0; done < RATE * SECONDS; done += STEP) {
-        float t = (float)done / (float)(RATE * SECONDS);
-        source->position = a3_vec3_make(-30.0f + 60.0f * t, 0.0f, -2.0f);
+    float pitch[8];
+    for (int done = 0; done < frames; done += STEP) {
+        source->position = a3_vec3_make(-PASS / 2.0f + speed * (float)done / (float)RATE, 0.0f, -2.0f);
         a3_mix_s16(&ctx, output + done * 2, STEP);
+        pitch[done * 8 / frames] = (float)voices[0].step_target / 4294967296.0f * (float)RATE / (float)sound.sample_rate;
     }
 
-    /* the loudness of each second, left and right, to see it pass */
-    for (int second = 0; second < SECONDS; second++) {
+    /* the loudness and pitch of each eighth of the pass, to see and hear it go by */
+    for (int part = 0; part < 8; part++) {
         double left = 0, right = 0;
-        for (int i = second * RATE; i < (second + 1) * RATE; i++) {
+        int from = part * frames / 8, to = (part + 1) * frames / 8;
+        for (int i = from; i < to; i++) {
             left += (double)output[i * 2] * output[i * 2];
             right += (double)output[i * 2 + 1] * output[i * 2 + 1];
         }
-        printf("second %d: left %6.0f, right %6.0f (RMS)\n", second, sqrt(left / RATE), sqrt(right / RATE));
+        printf("%4.1f s: left %6.0f, right %6.0f (RMS), pitch x%.3f\n", (double)from / RATE,
+               sqrt(left / (to - from)), sqrt(right / (to - from)), pitch[part]);
     }
 
-    int ok = write_file(argv[1], output, RATE * SECONDS);
+    int ok = write_file(argv[1], output, (uint32_t)frames);
     printf(ok ? "wrote %s\n" : "cannot write %s\n", argv[1]);
     a3_wav_free(&wav);
     return ok ? 0 : 1;

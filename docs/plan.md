@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1. és a 2. mérföldkő kész** (lásd a végén).
+Állapot: az **1–3. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -216,7 +216,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 |---|---|---|
 | 1 | CMake-projekt, mag (`a3dsr.h/.c`), WAV betöltő és író, mono források távolság szerinti csillapítással és equal-power pánozással, rámpázott erősítés, sztereó `float`/`int16` kimenet; kézzel számolt tesztek; `flyby` példa WAV-kimenettel | **kész** |
 | 2 | ITD/ILD és fejárnyék-szűrő, forrássugár szerint szűkülő irány; Win32 demo waveOut-tal | **kész** |
-| 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | |
+| 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | **kész** |
 | 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | |
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | |
 | 6 | Hangkorlát és prioritások, virtuális hangok | |
@@ -291,3 +291,68 @@ között vált, R a forrás sugarát (0 / 1 m), a nyilak a fejet fordítják. wa
 hangszálon; a vezérlés hármas pufferrel, egyetlen atomi cserével jut át (a 3. mérföldkő pillanatképének
 előfutára). `-selftest` kapcsolóval ablak nélkül, halkan 1,5 másodpercet lejátszik, és egy BMP-be kirajzolja,
 amit az ablak mutatna.
+
+## A 3. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **A pillanatkép nem a platformpéldában van, hanem egy külön, csak fejlécből álló fájlban** (`a3dsr_snapshot.h`):
+  az atomi csere a fordító beépített műveletével megy (MSVC `_InterlockedExchange`, GCC/Clang `__atomic`, vagy
+  C11 `stdatomic`), így bármelyik platformpélda használhatja, a mag (`a3dsr.c`) pedig továbbra is csak libc-t
+  igényel. A három szelet indexe és egy „új” bit egy szóban van: a játék szála egy cserével adja át a hátsó
+  szeletet, a hang szála egy cserével veszi át a középsőt, ha új. Egyik sem vár.
+- **Hermite-interpoláció nincs**, csak lineáris: a 7. mérföldkőben mérjük, kell-e.
+
+A modell:
+
+- **Pozíció és lépés 32.32 fixpontos** (`uint64_t`): a lépés = (a puffer frekvenciája / a keverőé) · `pitch` ·
+  Doppler, [1/16, 4] közé szorítva (`A3_MIN_STEP`, `A3_MAX_STEP`), a legközelebbi 2^-32-re kerekítve. Minden frame
+  a saját pozícióján szól, utána lép. 44,1 kHz-es puffer 48 kHz-en egy másodperc után pontosan a 44100. frame-en
+  áll (a teszt méri), mert nincs lebegőpontos összegzés.
+- **A lépés is rámpázik**, mint az erősítés: `start + (cél − start) · k / R`, nulla felé csonkítva; a rámpa
+  közben megszakítva az aktuális lépésből indul az új. Frame-enként nem osztunk: a hányados és a maradék
+  lépésenként nő (a keverés így 418-ról ~280 µs-ra gyorsult, bájtra ugyanazzal a kimenettel). Hogy `|delta| · k`
+  biztosan elférjen 64 biten, a rámpa legfeljebb `A3_MAX_RAMP_FRAMES` = 2^20 frame (48 kHz-en 21 s).
+- **Két út:** ha a lépés a teljes blokkban pontosan 1, a hang egész frame-en áll és nincs fejmodell, az
+  1. mérföldkő egyszerű, mintát másoló ciklusa fut (a pánozott `bench` ellenőrzőösszege nem változott). Minden
+  más az általános úton megy: előbb kiszámolja minden frame pozícióját, aztán egy ablakba gyűjti a puffer
+  azon frame-jeit, amelyeket ezek (és a késleltetett fül) olvasnak – a hang eleje előtt csend, ismétlésnél
+  körbeérve –, végül lineárisan interpolál; a törtrész a fixpontos pozícióból jön, ezért egy lineáris jelen az
+  eredmény pontos.
+- **Az ITD a lépéssel szorzódik:** a késleltetés kimeneti frame-ekben értendő, a pufferben ennek a lépésszerese
+  (dupla sebességnél 2,5 frame késés = 5 pufferframe). Rámpa közben a frame saját lépésével.
+- **Doppler** az OpenAL képletével: u = egységvektor a forrástól a hallgató felé, tényező =
+  (c − f · v_hallgató · u) / (c − f · v_forrás · u), ahol c = `speed_of_sound` (343), f = `doppler_factor` (1;
+  0 kikapcsolja). A vetített sebességek legfeljebb c / f-ek; ha a nevező ≤ 0 (a forrás gyorsabb a hangnál),
+  `A3_MAX_STEP`. A forrás a hallgatóban: 1.
+
+Tesztek (`test_resample`, 81 ellenőrzés; `test_snapshot`, 13): egy 100 · n mintájú rámpán, ahol a lineáris
+interpoláció pontos, a kimenet megmondja, hol szólt a frame. A Doppler kézzel számolt értékei (10/9, 10/11, 1,1,
+1,25, a szorítások); 24 kHz, `pitch` 2 / 1,5 / 0,5, 96 kHz fél sebességgel = pontosan 1; az egyszeri hang vége;
+ismétlés fél és dupla sebességgel, majd az egyszerű úton folytatva; a lépés rámpája (2000, 2125, 2275, 2450,
+2650, 2850), félbeszakítva, és vissza 1-re két frame között; egy hármmal nem osztható rámpa pontos fixpontos
+pozíciója (27 · 2^32 − 1); a rámpahossz korlátja; Doppler a keverésben; az ITD dupla sebességnél és a lépés
+rámpája közben; nincs elcsúszás; bájtra azonos kimenet bármilyen darabolásnál. A pillanatkép tesztje a szeletek
+logikáján túl két szálon 300 000 átadást ellenőriz: a hang szála soha nem lát félig írt szeletet, és az
+átadások sorszáma sosem csökken.
+
+A szándékos hibák (több mint húsz): mindet elkapják, egy kivétellel, amely egyenértékű (nem változtat a kimeneten): az
+egyszeri hang a vége után az általános úton nem számol tovább pozíciót – ez csak gyorsítás. Két tanulság:
+
+- Egy másik „túlélő” hiba (a blokk végi körbeérés kihagyása) azért nem bukott el, mert az a kód felesleges volt;
+  kivettük, és ez megmutatott egy valódi hibát: az egyszerű út ismétlésnél a puffer végén 0-ra állította a
+  kurzort maradékképzés helyett, így ha egy dupla sebességű hang a vég után állt meg, és 1-es sebességen
+  folytatódott, frame-eket ugrott. Javítva, teszt is van rá.
+- A lépés frame-enkénti, osztás nélküli számolását (hányados + maradék) három hibával törtük el (átvitel nélkül,
+  irány nélkül, 0-ról indulva): mindet a pontos fixpontos pozíció tesztje fogja meg. Az ITD lépését a céllépésből
+  véve csak az utólag írt „ITD a lépés rámpája közben” teszt bukik el.
+
+Mérés (`bench`, 64 mozgó forrás, hangonként egy másodpercnyi hangra): pánozva ~76 µs (egy mag 1%-a ~130 hangot
+kever), pánozva Dopplerrel, minden 10 ms-ban változó sebességgel ~280 µs (~35 hang), fejmodellel ~460 µs (~22
+hang). Az általános út még nincs hangolva: a 7. mérföldkőben.
+
+Példák: a `flyby` `-speed` kapcsolót kapott, és beállítja a forrás sebességét: 30 m/s-nál ×1,095-ről ×0,920-ra
+esik a hangmagasság. A Win32 demo a saját hármas puffere helyett a `a3dsr_snapshot.h`-t használja; D kapcsolja a
+Dopplert, a fel/le nyíl a keringés sebességét állítja, a pálya ellipszis (6 × 2,5 m), hogy a hang közeledjen és
+távolodjon; a forrás sebessége az ablak utolsó néhány képkockájának elmozdulásából jön, így a gyorsan húzott hang
+is elcsúszik.

@@ -16,18 +16,24 @@ The sound is a loop of short noise bursts over a low buzz (or your own 48 kHz WA
 |---|---|
 | mouse, left button | drag the sound |
 | H | head cues: off (equal-power panning, for speakers), ITD, head shadow, both (for headphones) |
-| O | the sound orbits you, or stays where you put it |
+| D | the Doppler shift on / off |
+| O | the sound orbits you (on an ellipse, 6 m by 2.5 m, so it comes and goes), or stays where you put it |
+| Up, Down | orbit faster / slower |
 | R | the sound's radius: a point, or 1 m (it surrounds you when it comes closer) |
 | Left, Right | turn your head by 15 degrees |
 | Space | start / stop the sound |
 | Esc | quit |
 
-The text shows the distance and pan, and with the head cues the interaural delay and how much of the high
-frequencies each ear gets; the bars at the bottom are the output level.
+The text shows the distance and pan, the sound's speed and the pitch the Doppler shift gives it, and with the head
+cues the interaural delay and how much of the high frequencies each ear gets; the bars at the bottom are the
+output level. The sound's velocity is how fast it moved over the last few frames of the window, so dragging it
+quickly is heard too.
 
-Threads: the window writes its controls into a triple buffer and swaps them in with one atomic exchange; the
+Threads: the window writes its controls into a triple buffer (`a3dsr_snapshot.h`) and publishes them with one
+atomic exchange; the
 audio thread, woken by waveOut when a 10 ms buffer is done, takes the newest controls, sets the source and mixes
 the next buffer. Eight buffers are queued (80 ms), which waveOut needs.
 
-`a3dsr_win32_demo -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window, writes how
-many buffers it played and their peaks, and draws what the window would show.
+`a3dsr_win32_demo -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window (the sound
+orbiting fast, with every head cue and Doppler), writes how many buffers it played, their peaks and the range of
+the Doppler pitch, and draws what the window would show.

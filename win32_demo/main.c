@@ -10,17 +10,21 @@
  *       plays 1.5 s quietly, without a window, reports what it played, and draws what the window would show
  *
  * The window is a map seen from above: you are in the middle, looking up the screen. Drag the sound with the
- * left mouse button, or let it orbit. Keys:
+ * left mouse button, or let it orbit (an ellipse, so it comes and goes: the Doppler shift needs a speed towards
+ * you or away). Keys:
  *   H       head cues: off (equal-power panning, for speakers), ITD, head shadow, both (for headphones)
+ *   D       Doppler on / off (the source's speed is how fast it moved over the last frames of the window)
  *   O       orbit on / off
+ *   Up / Down      orbit faster / slower
  *   R       the source's radius: a point, or 1 m (it surrounds you when it comes closer)
  *   Left / Right   turn your head
  *   Space   start / stop the sound
  *   Esc     quit
  *
- * The threads: the window's thread writes the controls into one slot of a triple buffer and swaps it in with one
- * atomic exchange; the audio thread takes the newest slot at the start of each 10 ms buffer, sets the sources
- * and mixes. The mixer itself never waits and never allocates, and the window never touches its state.
+ * The threads: the window's thread writes the controls into the back slot of a triple buffer (a3dsr_snapshot.h)
+ * and publishes it with one atomic exchange; the audio thread takes the newest slot at the start of each 10 ms
+ * buffer, sets the sources and mixes. The mixer itself never waits and never allocates, and the window never
+ * touches its state.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -30,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "a3dsr.h"
+#include "a3dsr_snapshot.h"
 #include "a3dsr_wav.h"
 
 #define RATE 48000
@@ -37,33 +42,31 @@
 #define BUFFER_COUNT 8             /* 80 ms queued: waveOut needs some room */
 #define PIXELS_PER_METRE 40.0f
 #define PI 3.14159265358979f
+#define ORBIT_X 6.0f   /* the orbit's half-width, metres */
+#define ORBIT_Z 2.5f   /* and half-depth */
 
 /* What the window asks the audio thread for. */
 typedef struct {
     a3_vec3 source;
-    float heading;   /* radians, 0 = looking down -Z, positive turns right */
+    a3_vec3 velocity; /* metres a second */
+    float heading;    /* radians, 0 = looking down -Z, positive turns right */
     uint8_t cues;
     uint8_t playing;
+    uint8_t doppler;
     float radius;
 } controls;
 
-/* The triple buffer: the window writes slots[back], then swaps it with the middle one (bit 4 says it is new);
-   the audio thread swaps the middle with its front one when it is new. */
+/* Three copies of the controls; the triple buffer says which one each thread may touch. */
 static controls slots[3];
-static int back = 1, front = 0;
-static volatile LONG middle = 2;
+static a3_triple triple;
 
 static void publish(const controls *c)
 {
-    slots[back] = *c;
-    back = (int)(InterlockedExchange(&middle, back | 4) & 3);
+    slots[a3_triple_back(&triple)] = *c;
+    a3_triple_publish(&triple);
 }
 
-static const controls *latest(void)
-{
-    if (middle & 4) front = (int)(InterlockedExchange(&middle, front) & 3);
-    return &slots[front];
-}
+static const controls *latest(void) { return &slots[a3_triple_front(&triple)]; }
 
 /* the audio thread's own state */
 static a3_context ctx;
@@ -82,6 +85,8 @@ static void fill(int i)
     const controls *c = latest();
     a3_source *s = &sources[0];
     s->position = c->source;
+    s->velocity = c->velocity;
+    ctx.doppler_factor = c->doppler ? 1.0f : 0.0f;
     s->head_cues = c->cues;
     s->radius = c->radius;
     if (c->playing && s->play_count == 0) s->play_count = ++play_count;
@@ -165,9 +170,37 @@ static void make_sound(void)
 }
 
 /* the window's state */
-static controls ui = { { 3.0f, 0.0f, -2.0f }, 0.0f, 0, 1, 0.0f };
+static controls ui = { { 0.0f, 0.0f, -ORBIT_Z }, { 0.0f, 0.0f, 0.0f }, 0.0f, 0, 1, 1, 0.0f };
 static int orbit = 1, dragging;
-static float orbit_angle;
+static float orbit_angle, orbit_speed = 1.5f; /* radians a second: 9 m/s at the front and back */
+static a3_vec3 last_source;
+static double last_time;
+
+static double now_seconds(void)
+{
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceCounter(&count);
+    QueryPerformanceFrequency(&frequency);
+    return (double)count.QuadPart / (double)frequency.QuadPart;
+}
+
+static a3_vec3 orbit_at(float angle) { return a3_vec3_make(ORBIT_X * sinf(angle), 0.0f, -ORBIT_Z * cosf(angle)); }
+
+/* The source's velocity from how far it moved since the last call, smoothed over a few calls (the mouse moves in
+   jumps); a jump of more than 50 m/s (picking it up somewhere else) counts as standing still. */
+static void track_velocity(void)
+{
+    double time = now_seconds();
+    float dt = (float)(time - last_time);
+    if (dt > 0.0f && last_time > 0.0) {
+        a3_vec3 v = a3_vec3_make((ui.source.x - last_source.x) / dt, 0.0f, (ui.source.z - last_source.z) / dt);
+        if (v.x * v.x + v.z * v.z > 50.0f * 50.0f) v = a3_vec3_make(0.0f, 0.0f, 0.0f);
+        ui.velocity.x += 0.3f * (v.x - ui.velocity.x);
+        ui.velocity.z += 0.3f * (v.z - ui.velocity.z);
+    }
+    last_source = ui.source;
+    last_time = time;
+}
 static HWND window;
 static int width = 800, height = 640;
 
@@ -232,6 +265,12 @@ static void paint(HDC target)
     a3_init(&formulas, RATE, NULL, NULL, 0);
     formulas.listener.forward = a3_vec3_make(sinf(ui.heading), 0.0f, -cosf(ui.heading));
     float distance = sqrtf(ui.source.x * ui.source.x + ui.source.z * ui.source.z);
+    a3_source moving;
+    a3_source_init(&moving);
+    moving.position = ui.source;
+    moving.velocity = ui.velocity;
+    formulas.doppler_factor = ui.doppler ? 1.0f : 0.0f;
+    float pitch = a3_doppler(&formulas, &moving);
     float pan = a3_listener_pan(&formulas.listener, ui.source);
     if (distance < ui.radius) pan *= distance / ui.radius;
     char text[256];
@@ -243,9 +282,13 @@ static void paint(HDC target)
         TextOutA(dc, 10, line, text, n);                                                                           \
         line += 18;                                                                                                \
     } while (0)
-    TEXT_LINE("A3DSR - drag the sound with the mouse. H head cues, O orbit, R radius, arrows turn, Space start/stop");
+    TEXT_LINE("A3DSR - drag the sound with the mouse. H head cues, D Doppler, O orbit, Up/Down orbit speed,");
+    TEXT_LINE("R radius, Left/Right turn, Space start/stop");
     TEXT_LINE("head cues: %s", cue_names[ui.cues & 3]);
-    TEXT_LINE("distance %.2f m, pan %+.2f, orbit %s, radius %.0f m", distance, pan, orbit ? "on" : "off", ui.radius);
+    TEXT_LINE("distance %.2f m, pan %+.2f, orbit %s (%.1f rad/s), radius %.0f m", distance, pan, orbit ? "on" : "off",
+              orbit_speed, ui.radius);
+    TEXT_LINE("Doppler %s: speed %.1f m/s, pitch x%.3f", ui.doppler ? "on" : "off",
+              sqrtf(ui.velocity.x * ui.velocity.x + ui.velocity.z * ui.velocity.z), pitch);
     if (ui.cues & A3_HEAD_ITD)
         TEXT_LINE("interaural delay %.3f ms (%.1f frames)", a3_itd_frames(&formulas, pan) * 1000.0f / RATE,
                   a3_itd_frames(&formulas, pan));
@@ -280,9 +323,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     switch (message) {
     case WM_TIMER:
         if (orbit && !dragging) {
-            orbit_angle += 0.016f * 0.8f; /* 0.8 radians a second */
-            ui.source = a3_vec3_make(3.0f * sinf(orbit_angle), 0.0f, -3.0f * cosf(orbit_angle));
+            double time = now_seconds();
+            if (last_time > 0.0) orbit_angle += (float)(time - last_time) * orbit_speed;
+            ui.source = orbit_at(orbit_angle);
         }
+        track_velocity();
         publish(&ui);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
@@ -296,12 +341,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     case WM_LBUTTONUP:
         dragging = 0;
         ReleaseCapture();
-        orbit_angle = atan2f(ui.source.x, -ui.source.z); /* the orbit carries on from here */
+        orbit_angle = atan2f(ui.source.x / ORBIT_X, -ui.source.z / ORBIT_Z); /* the orbit carries on from here */
         return 0;
     case WM_KEYDOWN:
         switch (wparam) {
         case 'H': ui.cues = (uint8_t)((ui.cues + 1) & 3); break;
+        case 'D': ui.doppler = !ui.doppler; break;
         case 'O': orbit = !orbit; break;
+        case VK_UP: orbit_speed = fminf(orbit_speed * 1.25f, 8.0f); break;
+        case VK_DOWN: orbit_speed = fmaxf(orbit_speed / 1.25f, 0.2f); break;
         case 'R': ui.radius = ui.radius > 0.0f ? 0.0f : 1.0f; break;
         case VK_SPACE: ui.playing = !ui.playing; break;
         case VK_LEFT: ui.heading -= PI / 12.0f; break;
@@ -352,6 +400,7 @@ static void setup_mixer(void)
     sources[0].buffer = &sound;
     sources[0].looping = 1;
     sources[0].reference_distance = 1.5f;
+    a3_triple_init(&triple);
     for (int i = 0; i < 3; i++) slots[i] = ui;
 }
 
@@ -389,7 +438,8 @@ static int save_picture(const char *path)
     return ok;
 }
 
-/* No window: 1.5 s of the sound going round, with every head cue, then a report of what was played. */
+/* No window: 1.5 s of the sound going round fast, with every head cue and Doppler, then a report of what was
+   played and the pitch the Doppler shift gave it at its fastest towards and away. */
 static int self_test(const char *report_path, const char *picture_path)
 {
     make_sound();
@@ -406,18 +456,29 @@ static int self_test(const char *report_path, const char *picture_path)
         return 1;
     }
     int max_left = 0, max_right = 0;
+    float lowest = 1.0f, highest = 1.0f;
+    a3_context formulas;
+    a3_init(&formulas, RATE, NULL, NULL, 0);
+    a3_source moving;
+    a3_source_init(&moving);
     for (int step = 0; step < 150; step++) {
-        orbit_angle += 0.04f;
-        ui.source = a3_vec3_make(3.0f * sinf(orbit_angle), 0.0f, -3.0f * cosf(orbit_angle));
+        orbit_angle += 0.04f; /* 4 radians a second: up to 24 m/s */
+        ui.source = orbit_at(orbit_angle);
+        ui.velocity = a3_vec3_make(4.0f * ORBIT_X * cosf(orbit_angle), 0.0f, 4.0f * ORBIT_Z * sinf(orbit_angle));
         publish(&ui);
+        moving.position = ui.source;
+        moving.velocity = ui.velocity;
+        float pitch = a3_doppler(&formulas, &moving);
+        lowest = fminf(lowest, pitch);
+        highest = fmaxf(highest, pitch);
         Sleep(10);
         if (peak_left > max_left) max_left = (int)peak_left;
         if (peak_right > max_right) max_right = (int)peak_right;
     }
     stop_audio(thread);
-    int ok = buffers_played >= 100 && max_left > 100 && max_right > 100;
-    fprintf(report, "%s buffers played %ld (10 ms each), peak left %d, right %d\n", ok ? "OK" : "FAIL",
-            (long)buffers_played, max_left, max_right);
+    int ok = buffers_played >= 100 && max_left > 100 && max_right > 100 && lowest < 0.98f && highest > 1.02f;
+    fprintf(report, "%s buffers played %ld (10 ms each), peak left %d, right %d, Doppler pitch x%.3f to x%.3f\n",
+            ok ? "OK" : "FAIL", (long)buffers_played, max_left, max_right, lowest, highest);
     if (picture_path) {
         ui.radius = 1.0f;
         int drawn = save_picture(picture_path);
