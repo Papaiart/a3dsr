@@ -55,6 +55,11 @@ Status: version 0.8, the eighth milestone of [the plan](docs/plan.md) (in Hungar
 - A Win32 demo with live output through WASAPI (about 20 ms of buffer) or waveOut: drag a sound around your head,
   switch the head cues and the Doppler shift, put a wall in the way, play music that stays with you, switch on a
   large room, and hear a crowd through a voice limit
+- A 3D showcase, drawn by [R3DSR](https://github.com/Papaiart/r3dsr) and simulated by
+  [P3DSR](https://github.com/Papaiart/p3dsr): a car whose engine follows its wheels, a drone at 24 m/s, a fountain
+  that surrounds you, a hall whose walls muffle the radio inside and whose reverb takes over when you walk in, and a
+  sound for every collision, with a radar of the voices heard and virtual. It opens with an 80 s tour and can render
+  that tour to frames and a WAV file for a video
 - How to connect it to SDL, miniaudio, WASAPI, waveOut or a microcontroller's I2S DMA:
   [docs/platforms.md](docs/platforms.md)
 
@@ -74,12 +79,14 @@ build/Release/a3dsr_flyby -wall build/wall.wav       # behind a wall in the midd
 build/Release/a3dsr_flyby -reverb build/hall.wav     # through a large hall: far away it is mostly reverb
 ```
 
-The Windows demo is a separate project that uses the engine from the outside:
+The Windows demos are a separate project that uses the engine from the outside (the first configure downloads R3DSR
+and P3DSR for the showcase, see [win32_demo/README.md](win32_demo/README.md)):
 
 ```bash
 cmake -S win32_demo -B win32_demo/build
 cmake --build win32_demo/build --config Release
 win32_demo/build/Release/a3dsr_win32_demo.exe [-waveout] [sound.wav]
+win32_demo/build/Release/a3dsr_showcase.exe [-waveout]
 ```
 
 For other outputs (SDL, miniaudio, a microcontroller) see [docs/platforms.md](docs/platforms.md).
@@ -223,7 +230,7 @@ libFuzzer.
 | `examples/flyby.c` | a source flying past (at any speed, with the Doppler shift, behind a wall, in a hall), rendered to a WAV file |
 | `examples/bench.c` | the benchmark above |
 | `examples/threads.h` | a small thread pool (Win32 or POSIX threads) that mixes the voices on several threads, for the benchmark and the tests |
-| `win32_demo/` | the Windows demo, live through WASAPI or waveOut (a separate CMake project) |
+| `win32_demo/` | the Windows demos, live through WASAPI or waveOut: `main.c` the map, `showcase.c` the 3D showcase (a separate CMake project) |
 | `tests/` | the tests, with expected values worked out by hand; `ctest` writes WAV files to `build/test_output` |
 | `tests/test_reference.c` | hashes of the mixer's output, the same on every platform |
 | `tests/fuzz_wav.c` | the WAV loader fed mutated files (a test), or a libFuzzer target |
