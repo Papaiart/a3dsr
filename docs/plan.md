@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1–5. mérföldkő kész** (lásd a végén).
+Állapot: az **1–6. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -219,7 +219,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | **kész** |
 | 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | **kész** |
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | **kész** |
-| 6 | Hangkorlát és prioritások, virtuális hangok | |
+| 6 | Hangkorlát és prioritások, virtuális hangok | **kész** |
 | 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | |
 
 ## Az 1. mérföldkő részletei
@@ -496,3 +496,69 @@ számától függetlenül. A küldő hangok az általános úton mennek: egy kü
 Példák: a `flyby` `-reverb` kapcsolója egy nagy csarnokon (méret 2, 2,5 s) viszi át a hangot: messze főleg
 utózengés, közel főleg maga a hang. A Win32 demóban V kapcsol egy nagy szobát (2 s), amelybe a mozgatott hang
 40%-ot küld.
+
+## A 6. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **A választás nem minden blokkban fut**, hanem akkor, amikor valami, amitől függ, megváltozott (egy hang
+  fontossága, egy indítás vagy leállítás, maga a korlát) – ezt a keverőhívás elején nézzük –, és minden 256.
+  frame-nél az `a3_init` óta (`ctx->frame`). A blokkok ehhez a rácshoz igazodnak, egy hívás közepén is. Így a
+  kimenet továbbra sem függ a darabolástól: egy hívás határán csak akkor választ újra, ha ott paraméter is
+  változott. A rácspontokra azért van szükség, hogy egy véget ért hang helyét egy blokkon belül átvegye valaki.
+- **Fontosság = prioritás × a hangosabbik a közvetlen erősítés (pánozás előtt: forrás · hallgató · távolság ·
+  elzárás) és a visszhang-küldés közül.** A küldés azért számít, mert egy fal mögötti, de a szobában szóló hang is
+  hallatszik. A 0, a negatív és a NaN prioritás 1-nek számít, így egy nullázott forrás is rendes forrás.
+- **A néma (0 fontosságú) hang nem kap helyet**, akkor sem, ha van szabad: virtuális, csak halad. Korlát nélkül
+  viszont minden hang szól, ahogy eddig, ezért korlát nélkül a kimenet bájtra ugyanaz, mint az 5. mérföldkőben (a
+  bench ellenőrzőösszegei). A korlát legfeljebb `A3_MAX_VOICE_LIMIT` (1024); a 0 és a nagyobb érték azt jelenti,
+  hogy nincs korlát.
+- **Aki helyet veszít, a rámpán elhalkul, aki kap, felhangosodik**; de a hang, amely még egy frame-et sem szólt,
+  rámpa nélkül indul el vagy marad csendben, mint bármely új hang. Az elhalkuló hang nem számít bele a korlátba,
+  így egy pillanatra eggyel több szólhat. A félúton visszakapott hang onnan fordul vissza, ahol tart.
+- **A visszatérő hang szűrői elölről indulnak**: a fejárnyék szűrője csendből (mint amikor bekapcsolják), az
+  aluláteresztő az első hallott frame-ből (mintha végig futott volna); a késleltetése és a lépése onnan folytatódik,
+  ahol tart.
+- **A virtuális hang pontosan úgy halad, mint a hallható**: a pozíció léptetése külön függvény lett (`walk`),
+  amelyet a keverés és a virtuális hang is használ. A virtuális hang így hurkol, gyorsul és lassul (pitch, Doppler,
+  a lépés rámpája), és egy egyszeri hang akkor ér véget, amikor hallva is véget érne (a fejmodell utójátékával
+  együtt). Amíg a lépése nem rámpázik, egy egész blokkot lép egyszerre: 32.32-ben a lépések egész számok, így
+  ugyanoda ér.
+
+A modell:
+
+- `ctx->max_voices` (0: nincs korlát), `source->priority` (az `a3_source_init` 1-et ad), `a3_voice_state` (leállt,
+  szól, elhalkul, virtuális; a már elhalkult hang virtuális).
+- A hang állapota (`state`): szól (0, a nullázott hang is), elhalkul (a célja a forrás paraméterei, de az erősítés és
+  a küldés 0), virtuális (nem keverjük, csak léptetjük). A forrás kért paramétereit (`asked`) a hang megőrzi, hogy egy
+  rácsponton, hívás nélkül is be tudjon lépni.
+- A legjobb K hangot egy K méretű min-kupac adja (O(N log K)), a kupac helye a kontextusban van. A holtversenyt a
+  kisebb index nyeri. A választás idempotens: ugyanazokkal a fontosságokkal újra futtatva semmit sem változtat.
+
+Tesztek (`test_limit`, 128 ellenőrzés): erősítés szerint pontosan a két hangosabb szól (bájtra), a prioritás
+felülírja az erősítést, a 0, a negatív és a NaN prioritás 1, holtversenyben az első K; a néma hang szabad hely mellett
+is virtuális; a küldés számít (elzárva 0,5 közvetlen, 0,8 küldés), visszhang nélkül már nem. A kupac 400 véletlen
+körben ugyanazt választja, mint a nyers erő (holtversenyekkel, leállított hangokkal, változó korláttal). Az
+elhalkulás és a felhangosodás frame-ről frame-re (8192 · (1 + k/4): 10240, 12288, 14336, 16384), két hívásra
+bontva is; a félúton visszafordított átúszás (11776-tól 8192-ig); az új hang teljes erővel indul, akkor is, ha
+mást szorít ki; szabad helyre a többit nem zavarva. A virtuális hang ott tér vissza, ahol hallva tartana (a
+rámpabufferen 50 n, a 10. frame-től; pitch 2-n a 20.-tól), és két kontextusban összevetve pozícióra, rámpára,
+lépésre és végére ugyanúgy halad, mint a hallható: hurkolva, egyszeri hangként, és fejmodellel (utójátékkal),
+változó pitch-csel és Dopplerrel. A belépés részletei: a még nem szólt hang teljes erővel jön, az aluláteresztő
+előkészítve (DC azonnal átmegy), a fejárnyék csendből indul (az első frame a polc ugrásválasza), a lépés rámpája
+1,5-ről folytatódik (21,875-nél tart). A véget ért egyszeri hang helyét a 256. frame-nél veszi át a hurok,
+bárhogy darabolva; a virtuális egyszeri hang is véget ér; a korlát ki- és bekapcsolása. Bájtra azonos kimenet
+bármilyen darabolásnál egy mozgó, újrainduló, fejmodelles, visszhangos jelenetben.
+
+Szándékos hibák (39): mindet elkapják, kettő kivételével, amelyek egyenértékűek: a virtuális hangok keverése 0
+erősítéssel (ugyanaz a kimenet, csak drágább), és a prioritás beállítása az `a3_source_init`-ben (a 0 is 1-nek
+számít). Négy elsőre túlélt, ezekre utólag került teszt: a még nem szólt hang felhangosodása belépéskor, a szűrők
+nullázása, az aluláteresztő előkészítése és a lépés rámpájának folytatása belépéskor.
+
+Mérés (`bench`, 64 mozgó forrás minden fejmodellel, 16 hallható): ~160 µs forrásonként egy másodpercnyi hangra,
+harmada annak, mintha mind a 64 szólna (~464 µs). A 48 virtuális hang, az elhalkulások és a választás (a források
+minden hívásban mozognak, így minden hívásban választ) ~40%-ot tesznek a 16 hallható költségéhez.
+
+Példák: a Win32 demóban L kapcsol egy 16 csiripelésből álló, körülötted sodródó tömeget: ki, mind hallható, vagy
+6-os hangkorlát. Ilyenkor a mozgatott hang 4-es prioritású, a zene hangos, így a maradék 4 helyet a 4 legközelebbi
+csiripelés kapja; a térképen a hallható világos, a virtuális sötét.

@@ -66,6 +66,17 @@
  *   (at 44.1 kHz) so the two are not the same. Each comb's feedback is 10^(-3 length / (decay * rate)), so the
  *   tail falls by 60 dB in `decay` seconds at low frequencies; the damping makes the high ones die sooner.
  * The reverb's memory is the caller's (a3_reverb_memory says how much), like everything else.
+ *
+ * Voice limit: with ctx->max_voices set, only that many voices are heard, the most important ones. A voice's
+ * importance is its source's priority times how loud it would be: the larger of its gain before panning (source
+ * gain * listener gain * distance model * occlusion) and its reverb send. Ties go to the lower source index; a
+ * voice of importance 0 (silent) never takes a place. The choice is made again whenever an importance changes, a
+ * source starts or stops, or the limit changes (at the start of a mix call), and at every A3_BLOCK_FRAMES-th frame
+ * counted from a3_init (so a place a sound that ended leaves is taken again within a block). A voice that loses
+ * its place fades out over the ramp; one that gets a place fades in, unless it has not played a frame yet. A voice
+ * without a place is virtual: it is not mixed, but it moves through its buffer exactly as if it were (loops, pitch,
+ * Doppler and all), so it comes back where it would be, and a one-shot ends when it would have. A voice fading out
+ * is mixed until it is silent and does not count against the limit.
  */
 
 #include <stddef.h>
@@ -85,6 +96,7 @@
 #define A3_REVERB_COMBS 8       /* the late reverb's parallel comb filters, for each ear */
 #define A3_REVERB_ALLPASSES 4   /* and its allpass filters in series after them */
 #define A3_REVERB_TAPS 6        /* the early reflections */
+#define A3_MAX_VOICE_LIMIT 1024 /* the highest voice limit; a3_context.max_voices above it means none */
 /* the context's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
 #define A3_WINDOW_FRAMES ((A3_BLOCK_FRAMES + A3_MAX_DELAY_FRAMES) * 4 + 4)
 
@@ -135,6 +147,9 @@ typedef struct {
     float occlusion;
     /* How much of the sound goes to the context's reverb: 0 (the default) none, 1 all of it. */
     float reverb_send;
+    /* How much the voice limit favours this source: its importance is priority times its gain. 0, below 0 or NaN
+       is taken as 1, so a zeroed source counts as any other; a3_source_init sets 1. */
+    float priority;
     uint8_t head_cues;        /* A3_HEAD_ITD | A3_HEAD_SHADOW, for headphones; 0 = equal-power panning */
     uint8_t looping;          /* 1: start again from the first frame after the last */
     /* 1: position and velocity are around the listener, not in the world: x to its right, y up, -z ahead; the
@@ -153,6 +168,14 @@ enum {
     A3_PARAM_SHADOW_LEFT, A3_PARAM_SHADOW_RIGHT, A3_PARAM_LOWPASS, A3_PARAM_SEND, A3_PARAM_COUNT
 };
 
+/* What the voice limit has made of a voice (a3_voice_state). */
+enum {
+    A3_VOICE_STOPPED, /* not playing: stopped, finished, or without a buffer */
+    A3_VOICE_PLAYING, /* heard */
+    A3_VOICE_FADING,  /* lost its place: still heard, fading out over the ramp */
+    A3_VOICE_VIRTUAL  /* not heard, but moving through its buffer as if it were */
+};
+
 /* The mixer's state for one source. Zero it once (a3_init does); after that only the mixer writes it. */
 typedef struct {
     uint32_t play_count; /* the source's play_count this voice is playing; 0 = none */
@@ -165,6 +188,11 @@ typedef struct {
     uint8_t wrapped;     /* a looping buffer has gone round: the delayed ear reads its end, not silence */
     uint8_t head_cues;   /* the source's head_cues at the last mix call (0 for a stereo buffer) */
     uint8_t prime;       /* the low-pass filters start from the next frame they hear, not from their state */
+    uint8_t state;       /* 0 playing, or A3_VOICE_FADING or A3_VOICE_VIRTUAL (zeroed: playing) */
+    uint8_t chosen;      /* scratch for the voice limit's choice */
+    /* the voice limit: the importance worked out at the last mix call, and the one the last choice was made on */
+    float importance, chosen_importance;
+    float asked[A3_PARAM_COUNT]; /* what the source asked for at the last mix call (target is 0 when fading) */
     /* the ramp: from start to target over ctx->ramp_frames frames, done frames of it so far */
     float start[A3_PARAM_COUNT], target[A3_PARAM_COUNT];
     uint32_t ramp_done;
@@ -224,6 +252,9 @@ typedef struct {
     /* How the reverb sends fade with distance: the source's own model with its rolloff times this. 0 (a3_init):
        not at all, as in a room. */
     float reverb_rolloff;
+    /* The most voices heard at once, the most important (see the top of this file); 0 (a3_init) or more than
+       A3_MAX_VOICE_LIMIT: every voice. */
+    int max_voices;
     a3_listener listener;
     a3_source *sources;
     a3_voice *voices;
@@ -234,16 +265,20 @@ typedef struct {
     float window[A3_WINDOW_FRAMES * 2];
     uint64_t positions[A3_BLOCK_FRAMES + 1]; /* and where the frame after the last would play */
     float send[A3_BLOCK_FRAMES]; /* the reverb bus, mono */
+    uint64_t frame;              /* frames mixed since a3_init: the voice limit chooses at every block's worth */
+    int last_limit;              /* the limit the last choice was made with (0: none) */
+    uint8_t reselect;            /* something has changed: choose again at the next mix call */
+    int32_t heap[A3_MAX_VOICE_LIMIT]; /* scratch for the voice limit: the best voices so far */
 } a3_context;
 
 /* Sets up a context for output at sample_rate, mixing source_count sources with their voices (both arrays the
    caller's, source_count long). Zeroes the voices; the sources are left as they are. The listener starts at
    the origin, looking down -Z, gain 1, with a head of radius 0.0875 m, still; sound travels at 343 m/s, with
    a Doppler factor of 1; occlusion keeps 0.5 of the gain and 0.1 of the high frequencies; the air takes none;
-   no reverb. */
+   no reverb; no voice limit. */
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count);
 
-/* A stopped source with gain 1, pitch 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
+/* A stopped source with gain 1, pitch 1, priority 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
    the origin of the world: a point, panned with equal power, not occluded. */
 void a3_source_init(a3_source *source);
 
@@ -256,6 +291,10 @@ void a3_mix_s16(a3_context *ctx, int16_t *out, int frames);
 /* 1 once source i, not looping, has played to its last frame (until it is started again); with head cues,
    A3_HEAD_TAIL_FRAMES later. */
 int a3_voice_finished(const a3_context *ctx, int i);
+
+/* What the voice limit has made of voice i at the last mix call: A3_VOICE_STOPPED, A3_VOICE_PLAYING,
+   A3_VOICE_FADING or A3_VOICE_VIRTUAL (a voice that has faded out is virtual). */
+int a3_voice_state(const a3_context *ctx, int i);
 
 /* The gain of the source's distance model at a distance from the listener. */
 float a3_distance_gain(const a3_source *source, float distance);

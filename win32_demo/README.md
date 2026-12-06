@@ -23,6 +23,7 @@ The sound is a loop of short noise bursts over a low buzz (or your own 48 kHz WA
 | W | a wall between you and the sound: none, half (occlusion 0.5), whole (occlusion 1: half the gain, a tenth at 5 kHz) |
 | M | music on / off: a stereo loop played relative to you, so it stays in your head as you turn |
 | V | reverb on / off: a large room (decay 2 s) the sound sends 40% of itself to |
+| L | a crowd of 16 chirps drifting around you: off, all heard, or a voice limit of 6 (the sound has priority 4, so it is always heard; the 4 nearest chirps get the places left; on the map a heard chirp is bright, a virtual one dim) |
 | Left, Right | turn your head by 15 degrees |
 | Space | start / stop the sound |
 | Esc | quit |
@@ -38,5 +39,5 @@ audio thread, woken by waveOut when a 10 ms buffer is done, takes the newest con
 the next buffer. Eight buffers are queued (80 ms), which waveOut needs.
 
 `a3dsr_win32_demo -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window (the sound
-orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music and the reverb), writes how many buffers it played, their peaks and the range of
+orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music, the reverb and the crowd limited), writes how many buffers it played, their peaks and the range of
 the Doppler pitch, and draws what the window would show.

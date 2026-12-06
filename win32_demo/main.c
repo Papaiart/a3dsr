@@ -20,6 +20,8 @@
  *   W       a wall between you and the sound: none, half (occlusion 0.5), whole (occlusion 1)
  *   M       music on / off: a stereo loop played relative to you, so it stays with you as you turn
  *   V       reverb on / off: a large room (2 s), the sound sending 40% of itself to it
+ *   L       a crowd of 16 chirps drifting around you: off, all heard, or a voice limit of 6 (the sound you move
+ *           has priority 4 and the music is loud, so the 4 nearest chirps get the other places)
  *   Left / Right   turn your head
  *   Space   start / stop the sound
  *   Esc     quit
@@ -47,6 +49,8 @@
 #define PI 3.14159265358979f
 #define ORBIT_X 6.0f   /* the orbit's half-width, metres */
 #define ORBIT_Z 2.5f   /* and half-depth */
+#define CROWD 16       /* chirps in the crowd */
+#define CROWD_LIMIT 6  /* voices heard with the crowd limited */
 
 /* What the window asks the audio thread for. */
 typedef struct {
@@ -60,6 +64,7 @@ typedef struct {
     float radius;
     float occlusion;
     uint8_t reverb;
+    uint8_t crowd; /* 0 off, 1 all heard, 2 a voice limit of CROWD_LIMIT */
 } controls;
 
 /* Three copies of the controls; the triple buffer says which one each thread may touch. */
@@ -76,9 +81,9 @@ static const controls *latest(void) { return &slots[a3_triple_front(&triple)]; }
 
 /* the audio thread's own state */
 static a3_context ctx;
-static a3_source sources[2]; /* the sound you move, and the music */
-static a3_voice voices[2];
-static a3_buffer sound, music;
+static a3_source sources[2 + CROWD]; /* the sound you move, the music, and the crowd */
+static a3_voice voices[2 + CROWD];
+static a3_buffer sound, music, chirp;
 static a3_reverb room;
 static float room_memory[80000];
 static int16_t buffers[BUFFER_COUNT][BUFFER_FRAMES * 2];
@@ -86,7 +91,16 @@ static WAVEHDR headers[BUFFER_COUNT];
 static HWAVEOUT device;
 static HANDLE buffer_done;
 static volatile LONG quitting, peak_left, peak_right, buffers_played;
+static volatile LONG crowd_heard; /* a bit for each chirp the mixer is playing (or fading out), for the window */
 static uint32_t play_count;
+
+/* Where chirp i is after some seconds: drifting round you at its own pace, coming closer and going away. */
+static a3_vec3 crowd_at(int i, float seconds)
+{
+    float angle = 6.2831853f * (float)i / CROWD + seconds * (0.05f + 0.01f * (float)(i % 5));
+    float distance = 4.5f + 3.0f * sinf(seconds * 0.3f + (float)i * 1.7f);
+    return a3_vec3_make(distance * sinf(angle), 0.0f, -distance * cosf(angle));
+}
 
 static void fill(int i)
 {
@@ -104,8 +118,22 @@ static void fill(int i)
     if (!c->music) sources[1].play_count = 0;
     if (c->reverb && !ctx.reverb) a3_reverb_clear(&room); /* no old tail when it comes back */
     ctx.reverb = c->reverb ? &room : NULL;
+    float seconds = (float)buffers_played * ((float)BUFFER_FRAMES / RATE);
+    for (int k = 0; k < CROWD; k++) {
+        a3_source *chirper = &sources[2 + k];
+        chirper->position = crowd_at(k, seconds);
+        if (c->crowd && chirper->play_count == 0) chirper->play_count = ++play_count;
+        if (!c->crowd) chirper->play_count = 0;
+    }
+    ctx.max_voices = c->crowd == 2 ? CROWD_LIMIT : 0;
     ctx.listener.forward = a3_vec3_make(sinf(c->heading), 0.0f, -cosf(c->heading));
     a3_mix_s16(&ctx, buffers[i], BUFFER_FRAMES);
+    LONG heard = 0;
+    for (int k = 0; k < CROWD; k++) {
+        int state = a3_voice_state(&ctx, 2 + k);
+        if (state == A3_VOICE_PLAYING || state == A3_VOICE_FADING) heard |= 1L << k;
+    }
+    InterlockedExchange(&crowd_heard, heard);
 
     int left = 0, right = 0;
     for (int f = 0; f < BUFFER_FRAMES; f++) {
@@ -203,6 +231,27 @@ static void make_music(void)
     music.frame_count = RATE * 2;
     music.sample_rate = RATE;
     music.channels = 2;
+}
+
+/* A chirp for the crowd: 40 ms rising from 2 to 3 kHz, fading in and out, then 210 ms of silence; looping. */
+static void make_chirp(void)
+{
+    static int16_t samples[RATE / 4];
+    float phase = 0.0f;
+    for (int i = 0; i < RATE / 4; i++) {
+        float t = (float)i / (float)RATE;
+        if (t >= 0.04f) {
+            samples[i] = 0;
+            continue;
+        }
+        phase += (2000.0f + 25000.0f * t) / (float)RATE;
+        float envelope = sinf(PI * t / 0.04f);
+        samples[i] = (int16_t)(6000.0f * envelope * sinf(2.0f * PI * phase));
+    }
+    chirp.samples = samples;
+    chirp.frame_count = RATE / 4;
+    chirp.sample_rate = RATE;
+    chirp.channels = 1;
 }
 
 /* the window's state */
@@ -304,6 +353,22 @@ static void paint(HDC target)
             SelectObject(dc, source_pen);
         }
     }
+    /* the crowd: bright while heard, dim while virtual */
+    HBRUSH heard_brush = CreateSolidBrush(RGB(120, 220, 140)), virtual_brush = CreateSolidBrush(RGB(50, 80, 60));
+    HPEN crowd_pen = CreatePen(PS_SOLID, 1, RGB(70, 110, 80));
+    int heard_count = 0;
+    if (ui.crowd) {
+        float seconds = (float)buffers_played * ((float)BUFFER_FRAMES / RATE);
+        SelectObject(dc, crowd_pen);
+        for (int k = 0; k < CROWD; k++) {
+            int cx, cy, heard = (crowd_heard >> k) & 1;
+            heard_count += heard;
+            to_screen(crowd_at(k, seconds), &cx, &cy);
+            SelectObject(dc, heard ? heard_brush : virtual_brush);
+            circle(dc, cx, cy, 4);
+        }
+        SelectObject(dc, source_pen);
+    }
     HBRUSH source_brush = CreateSolidBrush(ui.playing ? RGB(255, 170, 60) : RGB(110, 90, 60));
     SelectObject(dc, source_brush);
     circle(dc, sx, sy, 7);
@@ -331,7 +396,7 @@ static void paint(HDC target)
         line += 18;                                                                                                \
     } while (0)
     TEXT_LINE("A3DSR - drag the sound with the mouse. H head cues, D Doppler, O orbit, Up/Down orbit speed,");
-    TEXT_LINE("R radius, W wall, M music, V reverb, Left/Right turn, Space start/stop");
+    TEXT_LINE("R radius, W wall, M music, V reverb, L crowd, Left/Right turn, Space start/stop");
     TEXT_LINE("head cues: %s", cue_names[ui.cues & 3]);
     TEXT_LINE("distance %.2f m, pan %+.2f, orbit %s (%.1f rad/s), radius %.0f m", distance, pan, orbit ? "on" : "off",
               orbit_speed, ui.radius);
@@ -349,6 +414,11 @@ static void paint(HDC target)
                   powf(formulas.occlusion_gain, ui.occlusion), a3_source_hf_gain(&formulas, &moving));
     TEXT_LINE("music (stereo, relative to you): %s", ui.music ? "on" : "off");
     TEXT_LINE("reverb (a large room, 2 s, the sound sending 40%%): %s", ui.reverb ? "on" : "off");
+    if (ui.crowd)
+        TEXT_LINE("crowd: %d chirps, %d heard (%s)", CROWD, heard_count,
+                  ui.crowd == 2 ? "voice limit 6: the others are virtual" : "no voice limit");
+    else
+        TEXT_LINE("crowd: off");
 
     /* the output level of the last buffer */
     int levels[2] = { (int)peak_left, (int)peak_right };
@@ -369,6 +439,9 @@ static void paint(HDC target)
     DeleteObject(source_pen);
     DeleteObject(wall_pen);
     DeleteObject(source_brush);
+    DeleteObject(heard_brush);
+    DeleteObject(virtual_brush);
+    DeleteObject(crowd_pen);
     DeleteObject(bitmap);
     DeleteDC(dc);
 }
@@ -409,6 +482,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         case 'W': ui.occlusion = ui.occlusion >= 1.0f ? 0.0f : ui.occlusion + 0.5f; break;
         case 'M': ui.music = !ui.music; break;
         case 'V': ui.reverb = !ui.reverb; break;
+        case 'L': ui.crowd = (uint8_t)((ui.crowd + 1) % 3); break;
         case VK_SPACE: ui.playing = !ui.playing; break;
         case VK_LEFT: ui.heading -= PI / 12.0f; break;
         case VK_RIGHT: ui.heading += PI / 12.0f; break;
@@ -454,7 +528,7 @@ static int load_sound(const char *path, a3_wav *wav)
 static void setup_mixer(void)
 {
     make_music();
-    a3_init(&ctx, RATE, sources, voices, 2);
+    a3_init(&ctx, RATE, sources, voices, 2 + CROWD);
     a3_source_init(&sources[0]);
     sources[0].buffer = &sound;
     sources[0].looping = 1;
@@ -465,6 +539,16 @@ static void setup_mixer(void)
     sources[1].relative = 1;
     if (a3_reverb_init(&room, RATE, 1.5f, room_memory, 80000)) room.decay = 2.0f;
     sources[0].reverb_send = 0.4f; /* heard only while the context has the reverb */
+    sources[0].priority = 4.0f;    /* with the crowd limited, always among the voices heard */
+    make_chirp();
+    for (int k = 0; k < CROWD; k++) {
+        a3_source *chirper = &sources[2 + k];
+        a3_source_init(chirper);
+        chirper->buffer = &chirp;
+        chirper->looping = 1;
+        chirper->pitch = 0.7f + 0.05f * (float)k; /* each its own note and pace */
+        chirper->gain = 0.5f;
+    }
     a3_triple_init(&triple);
     for (int i = 0; i < 3; i++) slots[i] = ui;
 }
@@ -504,7 +588,7 @@ static int save_picture(const char *path)
 }
 
 /* No window: 1.5 s of the sound going round fast, with every head cue and Doppler, behind half a wall for the second
-   half, with the music and the reverb, then a report of what was played and the pitch the Doppler shift gave it at its fastest
+   half, with the music, the reverb and the crowd limited, then a report of what was played and the pitch the Doppler shift gave it at its fastest
    towards and away. */
 static int self_test(const char *report_path, const char *picture_path)
 {
@@ -512,6 +596,7 @@ static int self_test(const char *report_path, const char *picture_path)
     ui.cues = A3_HEAD_ALL;
     ui.music = 1;
     ui.reverb = 1;
+    ui.crowd = 2;
     setup_mixer();
     ctx.listener.gain = 0.1f; /* quietly: it really plays */
     FILE *report = fopen(report_path, "w");
@@ -523,7 +608,7 @@ static int self_test(const char *report_path, const char *picture_path)
         fclose(report);
         return 1;
     }
-    int max_left = 0, max_right = 0;
+    int max_left = 0, max_right = 0, most_heard = 0, fewest_heard = CROWD;
     float lowest = 1.0f, highest = 1.0f;
     a3_context formulas;
     a3_init(&formulas, RATE, NULL, NULL, 0);
@@ -543,11 +628,22 @@ static int self_test(const char *report_path, const char *picture_path)
         Sleep(10);
         if (peak_left > max_left) max_left = (int)peak_left;
         if (peak_right > max_right) max_right = (int)peak_right;
+        if (step >= 20) { /* past the start */
+            int heard = 0;
+            for (int k = 0; k < CROWD; k++) heard += (crowd_heard >> k) & 1;
+            if (heard > most_heard) most_heard = heard;
+            if (heard < fewest_heard) fewest_heard = heard;
+        }
     }
     stop_audio(thread);
-    int ok = buffers_played >= 100 && max_left > 100 && max_right > 100 && lowest < 0.98f && highest > 1.02f;
+    /* of the 6 places the sound and the music take 2; a chirp fading out is heard beside the 4 that took over */
+    int crowd_ok = fewest_heard >= 1 && most_heard <= CROWD_LIMIT;
+    int ok = buffers_played >= 100 && max_left > 100 && max_right > 100 && lowest < 0.98f && highest > 1.02f &&
+             crowd_ok;
     fprintf(report, "%s buffers played %ld (10 ms each), peak left %d, right %d, Doppler pitch x%.3f to x%.3f\n",
             ok ? "OK" : "FAIL", (long)buffers_played, max_left, max_right, lowest, highest);
+    fprintf(report, "%s crowd of %d with a voice limit of %d: %d to %d chirps heard\n", crowd_ok ? "OK" : "FAIL",
+            CROWD, CROWD_LIMIT, fewest_heard, most_heard);
     if (picture_path) {
         ui.radius = 1.0f;
         int drawn = save_picture(picture_path);

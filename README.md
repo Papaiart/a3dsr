@@ -7,7 +7,7 @@ A3DSR mixes sound sources placed in 3D into a stereo buffer that you own and han
 however it wants it. The mixer allocates nothing, does no I/O, takes no locks and needs only the C standard
 library, so it can run straight from an audio callback, on a PC, in a browser or on a microcontroller with an FPU.
 
-Status: version 0.5, the fifth milestone of [the plan](docs/plan.md) (in Hungarian).
+Status: version 0.6, the sixth milestone of [the plan](docs/plan.md) (in Hungarian).
 
 ## Features
 
@@ -31,6 +31,10 @@ Status: version 0.5, the fifth milestone of [the plan](docs/plan.md) (in Hungari
 - Reverb: each source sends some of itself into one bus that goes through early reflections (six panned taps) and
   a Freeverb-style late reverb (8 comb and 4 allpass filters per ear) whose decay time is set in seconds; the
   reverb's memory is yours too, and a voice that sends nothing costs nothing more
+- A voice limit: only the most important voices are heard (priority times how loud each would be, its reverb
+  send included), the others fade out and go on virtually, moving through their buffers exactly as if they were
+  heard, so they come back where they would be; the choice is made again as sources move, start and stop, and
+  every 256 frames, so the output still does not depend on how the mixing is split
 - Gain, delay, shadow, filter, send and playback speed changes slide over a short ramp (5 ms by default), so moving
   sources do not click and their pitch does not jump
 - Looping, one-shot and restartable sources, driven by a play counter the game owns
@@ -42,9 +46,10 @@ Status: version 0.5, the fifth milestone of [the plan](docs/plan.md) (in Hungari
 - A lock-free triple buffer (`a3dsr_snapshot.h`, header-only) to hand the sources and the listener from the game
   thread to the audio thread with one atomic exchange
 - A Win32 demo with live output through waveOut: drag a sound around your head, switch the head cues and the
-  Doppler shift, put a wall in the way, play music that stays with you, and switch on a large room
+  Doppler shift, put a wall in the way, play music that stays with you, switch on a large room, and hear a crowd
+  through a voice limit
 
-Coming next (see [docs/plan.md](docs/plan.md)): voice limits with priorities, then tuning and WASAPI output.
+Coming next (see [docs/plan.md](docs/plan.md)): tuning, WASAPI output, and mixing on several threads.
 
 ## Getting started
 
@@ -97,13 +102,16 @@ room.decay = 2.0f;                              /* seconds to fall by 60 dB */
 ctx.reverb = &room;
 sources[0].reverb_send = 0.3f;                  /* 30% of it into the room */
 
+ctx.max_voices = 16;                            /* the 16 most important heard, the rest virtual */
+sources[0].priority = 4.0f;                     /* worth four times its gain */
+
 /* every audio callback, or every game frame before mixing */
 ctx.listener.position = player_position;
 a3_mix_s16(&ctx, out, frames);                  /* out: frames * 2 samples, left, right */
 ```
 
-A **source** is what the game says (sound, position, velocity, gain, pitch, occlusion, reverb send, distance
-model, looping, play counter). A **voice** is what the mixer remembers (where it is playing, its ramps). The game writes only sources
+A **source** is what the game says (sound, position, velocity, gain, pitch, occlusion, reverb send, priority,
+distance model, looping, play counter). A **voice** is what the mixer remembers (where it is playing, its ramps). The game writes only sources
 and the listener, the mixer writes only voices. To mix on another thread, keep three copies of the sources and the
 listener and hand them over with `a3dsr_snapshot.h`:
 
@@ -135,11 +143,16 @@ with `a3dsr_bench` on one core of a desktop CPU (MSVC, Release):
 | with every head cue | about 450 µs | about 22 |
 | stereo, relative, still (not ramping) | about 72 µs | about 140 |
 | panned, each sending to the reverb (the reverb's share included) | about 300 µs | about 33 |
+| with every head cue, the 16 nearest heard (the voice limit), per source | about 160 µs | about 62 |
 
 The reverb itself runs once per block whatever the number of voices: about 1.2 ms per second of audio, 0.12% of a
 core. A voice at its buffer's own rate, at a whole frame, without head cues, with nothing in the way and sending
 nothing to the reverb, takes the plain path that copies samples; any other voice works out each frame's position,
 gathers the frames it reads into a window, interpolates and filters. Neither path is tuned yet (milestone 7).
+
+With a voice limit of 16 the 64 sources cost about a third of what they cost all heard: the 48 virtual voices, the
+fades and the choice (made at every call, as the sources keep moving) add about 40% to what the 16 heard cost. A
+virtual voice whose step is not ramping moves a whole block at once.
 
 ## Files
 

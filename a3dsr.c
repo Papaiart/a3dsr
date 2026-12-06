@@ -57,6 +57,7 @@ void a3_source_init(a3_source *source)
     source->max_distance = 1000.0f;
     source->rolloff = 1.0f;
     source->pitch = 1.0f;
+    source->priority = 1.0f;
 }
 
 float a3_distance_gain(const a3_source *source, float distance)
@@ -103,6 +104,14 @@ int a3_voice_finished(const a3_context *ctx, int i)
 {
     const a3_voice *voice = &ctx->voices[i];
     return voice->play_count != 0 && voice->play_count == ctx->sources[i].play_count && voice->finished;
+}
+
+int a3_voice_state(const a3_context *ctx, int i)
+{
+    const a3_voice *voice = &ctx->voices[i];
+    if (voice->play_count == 0 || voice->finished) return A3_VOICE_STOPPED;
+    if (voice->state == A3_VOICE_FADING && voice->ramp_done < ctx->ramp_frames) return A3_VOICE_FADING;
+    return voice->state ? A3_VOICE_VIRTUAL : A3_VOICE_PLAYING;
 }
 
 float a3_itd_frames(const a3_context *ctx, float pan)
@@ -389,9 +398,10 @@ static void current_params(const a3_context *ctx, const a3_voice *voice, float *
     for (int k = 0; k < A3_PARAM_COUNT; k++) params[k] = voice->start[k] + (voice->target[k] - voice->start[k]) * t;
 }
 
-/* What the source asks for now: the gains, delays and head shadows of both ears, the low-pass coefficient, and the
-   step. */
-static void source_params(const a3_context *ctx, const a3_source *source, float *params, uint64_t *step)
+/* What the source asks for now: the gains, delays and head shadows of both ears, the low-pass coefficient, the
+   send, and the step; and its importance to the voice limit. */
+static void source_params(const a3_context *ctx, const a3_source *source, float *params, uint64_t *step,
+                          float *importance)
 {
     a3_listener placed = placed_listener(ctx, source);
     const a3_listener *listener = &placed;
@@ -411,6 +421,9 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
         }
         params[A3_PARAM_SEND] = source->gain * listener->gain * source->reverb_send * room;
     }
+    float loudest = fabsf(gain) > fabsf(params[A3_PARAM_SEND]) ? fabsf(gain) : fabsf(params[A3_PARAM_SEND]);
+    float worth = (source->priority > 0.0f ? source->priority : 1.0f) * loudest;
+    *importance = worth > 0.0f ? worth : 0.0f; /* NaN (infinity times 0) counts as silent */
 
     uint32_t rate = source->buffer->sample_rate ? source->buffer->sample_rate : ctx->sample_rate;
     double speed = (double)rate / (double)ctx->sample_rate * (source->pitch > 0.0f ? source->pitch : 1.0f) *
@@ -455,6 +468,25 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
     }
 }
 
+/* Starts the voice's ramp from where it is now towards params and step. */
+static void aim(const a3_context *ctx, a3_voice *voice, const float *params, uint64_t step)
+{
+    current_params(ctx, voice, voice->start);
+    /* The low-pass filter switching on: it has not been running, so it starts from the next frame (a sound that
+       starts with it on starts from silence, which its zeroed state is). */
+    if (voice->start[A3_PARAM_LOWPASS] == 1.0f && params[A3_PARAM_LOWPASS] != 1.0f) voice->prime = 1;
+    voice->step_start = ramp_step(ctx, voice, voice->ramp_done);
+    memcpy(voice->target, params, sizeof voice->target);
+    voice->step_target = step;
+    voice->ramp_done = 0;
+}
+
+/* What a voice without a place aims at: the source's parameters, silent. */
+static void silence(float *params)
+{
+    params[A3_PARAM_GAIN_LEFT] = params[A3_PARAM_GAIN_RIGHT] = params[A3_PARAM_SEND] = 0.0f;
+}
+
 /* Once per mix call: (re)start, stop, and aim the ramp at what the source asks for now. */
 static void prepare_voice(a3_context *ctx, int i)
 {
@@ -476,7 +508,9 @@ static void prepare_voice(a3_context *ctx, int i)
 
     float params[A3_PARAM_COUNT];
     uint64_t step;
-    source_params(ctx, source, params, &step);
+    source_params(ctx, source, voice->asked, &step, &voice->importance);
+    memcpy(params, voice->asked, sizeof params);
+    if (voice->state) silence(params); /* fading or virtual: only its delays, filters and step move on */
     if (!voice->started) { /* a sound that starts now starts where it is: no ramp up from silence */
         voice->started = 1;
         memcpy(voice->start, params, sizeof params);
@@ -484,15 +518,109 @@ static void prepare_voice(a3_context *ctx, int i)
         voice->step_start = voice->step_target = step;
         voice->ramp_done = ctx->ramp_frames;
     } else if (memcmp(params, voice->target, sizeof params) != 0 || step != voice->step_target) {
-        current_params(ctx, voice, voice->start);
-        /* The low-pass filter switching on: it has not been running, so it starts from the next frame (a sound that
-           starts with it on starts from silence, which its zeroed state is). */
-        if (voice->start[A3_PARAM_LOWPASS] == 1.0f && params[A3_PARAM_LOWPASS] != 1.0f) voice->prime = 1;
-        voice->step_start = ramp_step(ctx, voice, voice->ramp_done);
-        memcpy(voice->target, params, sizeof params);
-        voice->step_target = step;
-        voice->ramp_done = 0;
+        aim(ctx, voice, params, step);
     }
+}
+
+/* Not heard in this block: virtual, or fading and already silent. */
+static int silent(const a3_context *ctx, const a3_voice *voice)
+{
+    return voice->state == A3_VOICE_VIRTUAL || (voice->state == A3_VOICE_FADING && voice->ramp_done >= ctx->ramp_frames);
+}
+
+/* A voice that gets a place. One fading out turns back from where it is; one not heard fades in from silence at its
+   delays, filters and step as they are, its filters starting afresh, or, if it has not played a frame yet, starts
+   where it is, as any sound does. */
+static void enter(const a3_context *ctx, a3_voice *voice)
+{
+    if (!voice->state) return;
+    if (!silent(ctx, voice)) {
+        voice->state = 0;
+        aim(ctx, voice, voice->asked, voice->step_target);
+        return;
+    }
+    voice->state = 0;
+    memcpy(voice->start, voice->asked, sizeof voice->start);
+    memcpy(voice->target, voice->asked, sizeof voice->target);
+    if (voice->position == 0) {
+        voice->step_start = voice->step_target;
+        voice->ramp_done = ctx->ramp_frames;
+        return;
+    }
+    silence(voice->start);
+    voice->step_start = ramp_step(ctx, voice, voice->ramp_done);
+    memset(voice->filter, 0, sizeof voice->filter);
+    voice->prime = 1;
+    voice->ramp_done = 0;
+}
+
+/* A voice that loses its place: it fades out, or, if it has not played a frame yet, goes quiet at once. */
+static void leave(const a3_context *ctx, a3_voice *voice)
+{
+    if (voice->state) return;
+    if (voice->position == 0) {
+        voice->state = A3_VOICE_VIRTUAL;
+        silence(voice->start);
+        silence(voice->target);
+        return;
+    }
+    float params[A3_PARAM_COUNT];
+    memcpy(params, voice->asked, sizeof params);
+    silence(params);
+    voice->state = A3_VOICE_FADING;
+    aim(ctx, voice, params, voice->step_target);
+}
+
+/* Whether voice a is worth more than voice b: more important, or as important and first. */
+static int better(const a3_voice *voices, int32_t a, int32_t b)
+{
+    return voices[a].importance > voices[b].importance || (voices[a].importance == voices[b].importance && a < b);
+}
+
+/* Restores the heap (of count voices, the least worth at the root) below the place at. */
+static void sift(a3_context *ctx, int count, int at)
+{
+    int32_t *heap = ctx->heap;
+    for (;;) {
+        int least = at, left = 2 * at + 1, right = left + 1;
+        if (left < count && better(ctx->voices, heap[least], heap[left])) least = left;
+        if (right < count && better(ctx->voices, heap[least], heap[right])) least = right;
+        if (least == at) return;
+        int32_t swap = heap[at];
+        heap[at] = heap[least];
+        heap[least] = swap;
+        at = least;
+    }
+}
+
+/* The voice limit's choice: the last_limit voices worth most get a place, the others lose theirs. */
+static void choose(a3_context *ctx)
+{
+    int limit = ctx->last_limit, count = 0;
+    for (int i = 0; i < ctx->source_count; i++) {
+        a3_voice *voice = &ctx->voices[i];
+        voice->chosen = 0;
+        voice->chosen_importance = voice->importance;
+        if (voice->play_count == 0 || voice->finished || !(voice->importance > 0.0f)) continue;
+        if (count < limit) {
+            ctx->heap[count++] = i;
+            if (count == limit)
+                for (int at = limit / 2 - 1; at >= 0; at--) sift(ctx, limit, at);
+        } else if (better(ctx->voices, i, ctx->heap[0])) {
+            ctx->heap[0] = i;
+            sift(ctx, limit, 0);
+        }
+    }
+    for (int j = 0; j < count; j++) ctx->voices[ctx->heap[j]].chosen = 1;
+    for (int i = 0; i < ctx->source_count; i++) {
+        a3_voice *voice = &ctx->voices[i];
+        if (voice->play_count == 0 || voice->finished) continue;
+        if (voice->chosen)
+            enter(ctx, voice);
+        else
+            leave(ctx, voice);
+    }
+    ctx->reselect = 0;
 }
 
 /* frames frames of the buffer from the voice's cursor, sliding the gains along their ramp. */
@@ -780,13 +908,12 @@ static int send_on(const a3_context *ctx, const a3_voice *voice)
 }
 
 /*
- * Mixes frames (up to A3_BLOCK_FRAMES) of one voice that reads between frames. First it works out where each frame
- * plays (ctx->positions) and how many frames there are to play: a non-looping voice stops right after its last
- * buffer frame, or with head cues after exactly A3_HEAD_TAIL_FRAMES more output frames, so where it stops does not
- * depend on how the mixing is split. Then it fills the window with the buffer frames those positions (and the
- * delayed ear) read, and mixes.
+ * Works out where each of the next frames (up to A3_BLOCK_FRAMES) of a voice plays (ctx->positions) and how many
+ * there are to play, which it returns, with the position after them and how far the ramp will have gone: a
+ * non-looping voice stops right after its last buffer frame, or with head cues after exactly A3_HEAD_TAIL_FRAMES more
+ * output frames, so where it stops does not depend on how the mixing is split.
  */
-static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
+static int walk(a3_context *ctx, const a3_source *source, a3_voice *voice, int frames, uint64_t *next, uint32_t *ramped)
 {
     uint64_t end = (uint64_t)source->buffer->frame_count << 32;
     if (source->looping && voice->position >= end) { /* gone round in the last block, or a shorter buffer swapped in */
@@ -834,7 +961,56 @@ static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voic
         position += step;
     }
     ctx->positions[n] = position;
+    *next = position;
+    *ramped = k;
+    return n;
+}
 
+/* After walk: where the voice is now, and whether it has finished. */
+static void walked(const a3_source *source, a3_voice *voice, uint64_t position, uint32_t k)
+{
+    uint64_t end = (uint64_t)source->buffer->frame_count << 32;
+    voice->ramp_done = k;
+    voice->position = position; /* a loop's position comes back round at the start of the next block */
+    if (!source->looping && ((voice->head_cues & A3_HEAD_ALL) ? voice->tail >= A3_HEAD_TAIL_FRAMES : position >= end))
+        voice->finished = 1;
+}
+
+/* A virtual voice: through the buffer as mix_general would take it, without a sound. While its step is not
+   ramping, the whole block in one go, to the same position (the steps are whole numbers, 32.32), except in a
+   head-cue tail. */
+static void mix_virtual(a3_context *ctx, const a3_source *source, a3_voice *voice, int frames)
+{
+    uint64_t end = (uint64_t)source->buffer->frame_count << 32, step = voice->step_target;
+    if (voice->ramp_done >= ctx->ramp_frames && source->looping) {
+        if (voice->position >= end) {
+            voice->position %= end;
+            voice->wrapped = 1;
+        }
+        voice->position += step * (uint64_t)frames;
+        return;
+    }
+    if (voice->ramp_done >= ctx->ramp_frames && !(voice->head_cues & A3_HEAD_ALL)) {
+        if (voice->position < end) {
+            uint64_t before_end = (end - voice->position + step - 1) / step; /* the frames it has left to play */
+            voice->position += step * (before_end < (uint64_t)frames ? before_end : (uint64_t)frames);
+        }
+        if (voice->position >= end) voice->finished = 1;
+        return;
+    }
+    uint64_t position;
+    uint32_t k;
+    walk(ctx, source, voice, frames, &position, &k);
+    walked(source, voice, position, k);
+}
+
+/* Mixes frames (up to A3_BLOCK_FRAMES) of one voice that reads between frames: walks it, fills the window with the
+   buffer frames its positions (and the delayed ear) read, and mixes. */
+static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
+{
+    uint64_t position;
+    uint32_t k;
+    int n = walk(ctx, source, voice, frames, &position, &k);
     if (n > 0) {
         /* the window: from the longest delay before the first frame to a frame after the last */
         uint64_t longest = 0;
@@ -859,9 +1035,7 @@ static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voic
                                                                                                  origin);
     }
 
-    voice->ramp_done = k;
-    voice->position = position; /* a loop's position comes back round at the start of the next block */
-    if (!source->looping && (head ? voice->tail >= A3_HEAD_TAIL_FRAMES : position >= end)) voice->finished = 1;
+    walked(source, voice, position, k);
 }
 
 /* A voice plays the plain way while its step is exactly 1 for the whole block, it is at a whole frame, and it has no
@@ -873,33 +1047,63 @@ static int plain(const a3_context *ctx, const a3_voice *voice)
            !send_on(ctx, voice);
 }
 
-/* Mixes one block of every playing voice into ctx->mix, in source order, then the reverb bus. */
+/* Mixes one block of every playing voice into ctx->mix, in source order, then the reverb bus. A block does not
+   cross a multiple of A3_BLOCK_FRAMES frames since a3_init, where the voice limit chooses again. */
 static void mix_block(a3_context *ctx, int frames)
 {
+    if (ctx->last_limit && ctx->frame % A3_BLOCK_FRAMES == 0) choose(ctx);
     memset(ctx->mix, 0, sizeof(float) * 2 * (size_t)frames);
     if (ctx->reverb) memset(ctx->send, 0, sizeof(float) * (size_t)frames);
     for (int i = 0; i < ctx->source_count; i++) {
         a3_voice *voice = &ctx->voices[i];
         if (voice->play_count == 0 || voice->finished) continue;
-        if (plain(ctx, voice))
+        if (voice->state && silent(ctx, voice)) {
+            voice->state = A3_VOICE_VIRTUAL;
+            mix_virtual(ctx, &ctx->sources[i], voice, frames);
+        } else if (plain(ctx, voice))
             mix_panned(ctx, &ctx->sources[i], voice, ctx->mix, frames);
         else
             mix_general(ctx, &ctx->sources[i], voice, ctx->mix, frames);
     }
     if (ctx->reverb) a3_reverb_process(ctx->reverb, ctx->send, ctx->mix, frames);
+    ctx->frame += (uint64_t)frames;
 }
 
+/* How many of the frames left to mix go in the next block: up to the next multiple of A3_BLOCK_FRAMES. */
+static int block_frames(const a3_context *ctx, int left)
+{
+    int room = A3_BLOCK_FRAMES - (int)(ctx->frame % A3_BLOCK_FRAMES);
+    return left < room ? left : room;
+}
+
+/* Once per mix call: every voice aimed at what its source asks for, then the voice limit's choice if anything it
+   depends on has changed (without a limit every voice plays). */
 static void prepare(a3_context *ctx)
 {
     if (ctx->ramp_frames > A3_MAX_RAMP_FRAMES) ctx->ramp_frames = A3_MAX_RAMP_FRAMES;
-    for (int i = 0; i < ctx->source_count; i++) prepare_voice(ctx, i);
+    int limit = ctx->max_voices > 0 && ctx->max_voices <= A3_MAX_VOICE_LIMIT ? ctx->max_voices : 0;
+    if (limit != ctx->last_limit) {
+        ctx->last_limit = limit;
+        ctx->reselect = 1;
+    }
+    for (int i = 0; i < ctx->source_count; i++) {
+        a3_voice *voice = &ctx->voices[i];
+        uint32_t playing = voice->play_count;
+        prepare_voice(ctx, i);
+        if (voice->play_count != playing || voice->importance != voice->chosen_importance) ctx->reselect = 1;
+        if (!limit) enter(ctx, voice);
+    }
+    if (!limit)
+        ctx->reselect = 0;
+    else if (ctx->reselect)
+        choose(ctx);
 }
 
 void a3_mix_float(a3_context *ctx, float *out, int frames)
 {
     prepare(ctx);
-    for (int start = 0; start < frames; start += A3_BLOCK_FRAMES) {
-        int n = frames - start < A3_BLOCK_FRAMES ? frames - start : A3_BLOCK_FRAMES;
+    for (int start = 0, n; start < frames; start += n) {
+        n = block_frames(ctx, frames - start);
         mix_block(ctx, n);
         memcpy(out + start * 2, ctx->mix, sizeof(float) * 2 * (size_t)n);
     }
@@ -908,8 +1112,8 @@ void a3_mix_float(a3_context *ctx, float *out, int frames)
 void a3_mix_s16(a3_context *ctx, int16_t *out, int frames)
 {
     prepare(ctx);
-    for (int start = 0; start < frames; start += A3_BLOCK_FRAMES) {
-        int n = frames - start < A3_BLOCK_FRAMES ? frames - start : A3_BLOCK_FRAMES;
+    for (int start = 0, n; start < frames; start += n) {
+        n = block_frames(ctx, frames - start);
         mix_block(ctx, n);
         int16_t *dst = out + start * 2;
         for (int i = 0; i < n * 2; i++) {
