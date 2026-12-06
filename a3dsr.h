@@ -53,8 +53,22 @@
  * by distance, occlusion and air but not panned and without head cues: for music, ambience and UI sounds. A
  * relative source (a3_source.relative) is placed around the listener rather than in the world, so it follows
  * the listener; at (0, 0, 0) it plays in the middle of the head at full gain.
+ *
+ * Reverb: give the context an a3_reverb (ctx->reverb) and each source a reverb_send. Every voice sends its sound,
+ * mono, into one bus, times source gain * listener gain * reverb_send (and its distance model with rolloff *
+ * ctx->reverb_rolloff, by default none: in a room the reverb stays as loud wherever the source is, so far sounds
+ * are mostly reverb). The send is taken before the head cues and the low-pass filter: occlusion blocks the direct
+ * path, not the room. The bus goes through the reverb once per block and its stereo output is added to the mix:
+ * - early reflections: A3_REVERB_TAPS taps of a delay line, from 4.3 to 31.3 ms (times the room size), each
+ *   quieter than the last and panned to one side or the other;
+ * - late reverb, from the last tap on: Jezar's Freeverb, 8 parallel comb filters with a low-pass in their
+ *   feedback (the damping) and then 4 allpass filters, for each ear, the right ear's lines 23 frames longer
+ *   (at 44.1 kHz) so the two are not the same. Each comb's feedback is 10^(-3 length / (decay * rate)), so the
+ *   tail falls by 60 dB in `decay` seconds at low frequencies; the damping makes the high ones die sooner.
+ * The reverb's memory is the caller's (a3_reverb_memory says how much), like everything else.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define A3_BLOCK_FRAMES 256 /* frames mixed at a time into the context's accumulator */
@@ -68,6 +82,9 @@
 #define A3_MAX_RAMP_FRAMES (1u << 20) /* the longest ramp: 21 s at 48 kHz; longer ones are held to it */
 #define A3_HF_REFERENCE 5000.0f /* hertz: where the low-pass filter's gain is given, as in OpenAL's EFX */
 #define A3_MIN_HF_GAIN 0.01f    /* the most the low-pass filter takes off at A3_HF_REFERENCE: -40 dB */
+#define A3_REVERB_COMBS 8       /* the late reverb's parallel comb filters, for each ear */
+#define A3_REVERB_ALLPASSES 4   /* and its allpass filters in series after them */
+#define A3_REVERB_TAPS 6        /* the early reflections */
 /* the context's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
 #define A3_WINDOW_FRAMES ((A3_BLOCK_FRAMES + A3_MAX_DELAY_FRAMES) * 4 + 4)
 
@@ -116,6 +133,8 @@ typedef struct {
     /* How much is in the way, from 0 (nothing, the default) to 1 (as much as the context's occlusion_gain and
        occlusion_hf say); in between it scales both in decibels. The game works it out, say from a ray. */
     float occlusion;
+    /* How much of the sound goes to the context's reverb: 0 (the default) none, 1 all of it. */
+    float reverb_send;
     uint8_t head_cues;        /* A3_HEAD_ITD | A3_HEAD_SHADOW, for headphones; 0 = equal-power panning */
     uint8_t looping;          /* 1: start again from the first frame after the last */
     /* 1: position and velocity are around the listener, not in the world: x to its right, y up, -z ahead; the
@@ -127,10 +146,11 @@ typedef struct {
 } a3_source;
 
 /* What a voice ramps when it changes: the gain of each ear, the delay of each ear (frames), the head shadow
-   of each ear (alpha, the gain of the high frequencies) and the low-pass filter's coefficient (1 = open). */
+   of each ear (alpha, the gain of the high frequencies), the low-pass filter's coefficient (1 = open) and the gain
+   of the reverb send. */
 enum {
     A3_PARAM_GAIN_LEFT, A3_PARAM_GAIN_RIGHT, A3_PARAM_DELAY_LEFT, A3_PARAM_DELAY_RIGHT,
-    A3_PARAM_SHADOW_LEFT, A3_PARAM_SHADOW_RIGHT, A3_PARAM_LOWPASS, A3_PARAM_COUNT
+    A3_PARAM_SHADOW_LEFT, A3_PARAM_SHADOW_RIGHT, A3_PARAM_LOWPASS, A3_PARAM_SEND, A3_PARAM_COUNT
 };
 
 /* The mixer's state for one source. Zero it once (a3_init does); after that only the mixer writes it. */
@@ -152,6 +172,31 @@ typedef struct {
        and right */
     float filter[6];
 } a3_voice;
+
+/*
+ * A room's reverb (see the top of this file). Set it up with a3_reverb_init; the first four fields are the game's to
+ * change between mix calls (gain and early_gain slide over a 5 ms ramp, decay and damping apply at once); the rest is
+ * the reverb's own.
+ */
+typedef struct {
+    float decay;      /* seconds for the late reverb to fall by 60 dB; a3_reverb_init sets 1.5 */
+    float damping;    /* the low-pass in the combs' feedback, 0 (none) to 0.95; a3_reverb_init sets 0.2 */
+    float gain;       /* the late reverb's level; a3_reverb_init sets 0.3 */
+    float early_gain; /* the early reflections' level; a3_reverb_init sets 0.5 */
+
+    uint32_t sample_rate, ramp_frames;
+    /* the lines' lengths in frames: combs and allpasses for the left ear, then the right; the taps' delays */
+    uint32_t comb_length[2][A3_REVERB_COMBS], allpass_length[2][A3_REVERB_ALLPASSES];
+    uint32_t tap_delay[A3_REVERB_TAPS], early_length;
+    float tap_left[A3_REVERB_TAPS], tap_right[A3_REVERB_TAPS]; /* each tap's gain in each ear */
+    float comb_feedback[2][A3_REVERB_COMBS]; /* from decay, worked out at each a3_reverb_process */
+    float *comb[2][A3_REVERB_COMBS], *allpass[2][A3_REVERB_ALLPASSES], *early; /* the lines, in the caller's memory */
+    uint32_t comb_at[2][A3_REVERB_COMBS], allpass_at[2][A3_REVERB_ALLPASSES], early_at;
+    float comb_store[2][A3_REVERB_COMBS]; /* the damping filters' last outputs */
+    float gain_start, gain_target, early_start, early_target; /* the level ramp, like a voice's */
+    uint32_t ramp_done;
+    uint8_t started;
+} a3_reverb;
 
 typedef struct {
     a3_vec3 position;
@@ -175,6 +220,10 @@ typedef struct {
     /* What a metre of air leaves of the high frequencies at A3_HF_REFERENCE, over the distance to a source (up to
        its max_distance): 1 = none (a3_init), 0.994 is OpenAL's (about 0.05 dB a metre). */
     float air_hf_per_metre;
+    a3_reverb *reverb; /* NULL (a3_init): no reverb, and the sends cost nothing */
+    /* How the reverb sends fade with distance: the source's own model with its rolloff times this. 0 (a3_init):
+       not at all, as in a room. */
+    float reverb_rolloff;
     a3_listener listener;
     a3_source *sources;
     a3_voice *voices;
@@ -184,12 +233,14 @@ typedef struct {
        buffer's right channel in the second half), and where each frame plays */
     float window[A3_WINDOW_FRAMES * 2];
     uint64_t positions[A3_BLOCK_FRAMES + 1]; /* and where the frame after the last would play */
+    float send[A3_BLOCK_FRAMES]; /* the reverb bus, mono */
 } a3_context;
 
 /* Sets up a context for output at sample_rate, mixing source_count sources with their voices (both arrays the
    caller's, source_count long). Zeroes the voices; the sources are left as they are. The listener starts at
    the origin, looking down -Z, gain 1, with a head of radius 0.0875 m, still; sound travels at 343 m/s, with
-   a Doppler factor of 1; occlusion keeps 0.5 of the gain and 0.1 of the high frequencies; the air takes none. */
+   a Doppler factor of 1; occlusion keeps 0.5 of the gain and 0.1 of the high frequencies; the air takes none;
+   no reverb. */
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count);
 
 /* A stopped source with gain 1, pitch 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
@@ -235,6 +286,21 @@ float a3_source_hf_gain(const a3_context *ctx, const a3_source *source);
 /* The coefficient a of the one-pole low-pass filter y = a x + (1 - a) y1 whose gain at A3_HF_REFERENCE (or at
    Nyquist, if that is lower) is hf_gain, at a sample rate: 1 for an hf_gain of 1 or more. */
 float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain);
+
+/* How many floats of memory a reverb needs at a sample rate for a room size: 1 is Freeverb's room (combs of 25 to
+   37 ms, reflections up to 31.3 ms); 2 is twice as large. About 29 000 floats (117 KB) at 48 kHz for a room of 1. */
+size_t a3_reverb_memory(uint32_t sample_rate, float room);
+
+/* Sets up a reverb in the caller's memory (floats long, zeroed here) with the default settings. Returns 1, or 0 if
+   the memory is too small or the rate or room is not above 0. */
+int a3_reverb_init(a3_reverb *reverb, uint32_t sample_rate, float room, float *memory, size_t floats);
+
+/* Silences the reverb: empties its lines, so nothing more is heard of what went in before. */
+void a3_reverb_clear(a3_reverb *reverb);
+
+/* Runs frames of mono input through the reverb and adds its stereo output to out (frames * 2, interleaved). The
+   mixer calls it once per block with the bus; call it yourself to use the reverb on its own. */
+void a3_reverb_process(a3_reverb *reverb, const float *in, float *out, int frames);
 
 a3_vec3 a3_vec3_make(float x, float y, float z);
 

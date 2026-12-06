@@ -7,7 +7,7 @@
  * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: panned; panned with
  * Doppler (each voice's speed changing every call, so it reads between frames and its step ramps); panned behind
  * walls (each voice's occlusion changing every call, so its low-pass filter runs and ramps); with every head cue;
- * and stereo buffers playing relative to the listener.
+ * stereo buffers playing relative to the listener; and panned, each voice sending to a reverb.
  *
  *   a3dsr_bench
  */
@@ -27,15 +27,19 @@ static a3_voice voices[SOURCES];
 static int16_t out[STEP * 2];
 
 static a3_buffer buffer = { noise, RATE, RATE }, stereo_buffer = { noise2, RATE, RATE, 2 };
+static float reverb_memory[40000];
 
-static void run(const char *name, uint8_t cues, int doppler, int occluded, int stereo)
+static void run(const char *name, uint8_t cues, int doppler, int occluded, int stereo, int reverb)
 {
     a3_context ctx;
     a3_init(&ctx, RATE, sources, voices, SOURCES);
+    a3_reverb room;
+    if (reverb && a3_reverb_init(&room, RATE, 1.0f, reverb_memory, 40000)) ctx.reverb = &room;
     for (int i = 0; i < SOURCES; i++) {
         a3_source_init(&sources[i]);
         sources[i].buffer = stereo ? &stereo_buffer : &buffer;
         sources[i].relative = (uint8_t)stereo;
+        sources[i].reverb_send = reverb ? 0.3f : 0.0f;
         sources[i].looping = 1;
         sources[i].play_count = 1;
         sources[i].head_cues = cues;
@@ -72,10 +76,11 @@ int main(void)
         noise2[i * 2] = noise[i];
         noise2[i * 2 + 1] = (int16_t)(noise[i] ^ 0x5A5);
     }
-    run("panned", 0, 0, 0, 0);
-    run("panned with Doppler", 0, 1, 0, 0);
-    run("panned, occluded", 0, 0, 1, 0);
-    run("head cues", A3_HEAD_ALL, 0, 0, 0);
-    run("stereo", 0, 0, 0, 1);
+    run("panned", 0, 0, 0, 0, 0);
+    run("panned with Doppler", 0, 1, 0, 0, 0);
+    run("panned, occluded", 0, 0, 1, 0, 0);
+    run("head cues", A3_HEAD_ALL, 0, 0, 0, 0);
+    run("stereo", 0, 0, 0, 1, 0);
+    run("panned, with reverb", 0, 0, 0, 0, 1);
     return 0;
 }

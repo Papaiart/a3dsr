@@ -19,6 +19,7 @@
  *   R       the source's radius: a point, or 1 m (it surrounds you when it comes closer)
  *   W       a wall between you and the sound: none, half (occlusion 0.5), whole (occlusion 1)
  *   M       music on / off: a stereo loop played relative to you, so it stays with you as you turn
+ *   V       reverb on / off: a large room (2 s), the sound sending 40% of itself to it
  *   Left / Right   turn your head
  *   Space   start / stop the sound
  *   Esc     quit
@@ -58,6 +59,7 @@ typedef struct {
     uint8_t music;
     float radius;
     float occlusion;
+    uint8_t reverb;
 } controls;
 
 /* Three copies of the controls; the triple buffer says which one each thread may touch. */
@@ -77,6 +79,8 @@ static a3_context ctx;
 static a3_source sources[2]; /* the sound you move, and the music */
 static a3_voice voices[2];
 static a3_buffer sound, music;
+static a3_reverb room;
+static float room_memory[80000];
 static int16_t buffers[BUFFER_COUNT][BUFFER_FRAMES * 2];
 static WAVEHDR headers[BUFFER_COUNT];
 static HWAVEOUT device;
@@ -98,6 +102,8 @@ static void fill(int i)
     if (!c->playing) s->play_count = 0;
     if (c->music && sources[1].play_count == 0) sources[1].play_count = ++play_count;
     if (!c->music) sources[1].play_count = 0;
+    if (c->reverb && !ctx.reverb) a3_reverb_clear(&room); /* no old tail when it comes back */
+    ctx.reverb = c->reverb ? &room : NULL;
     ctx.listener.forward = a3_vec3_make(sinf(c->heading), 0.0f, -cosf(c->heading));
     a3_mix_s16(&ctx, buffers[i], BUFFER_FRAMES);
 
@@ -325,7 +331,7 @@ static void paint(HDC target)
         line += 18;                                                                                                \
     } while (0)
     TEXT_LINE("A3DSR - drag the sound with the mouse. H head cues, D Doppler, O orbit, Up/Down orbit speed,");
-    TEXT_LINE("R radius, W wall, M music, Left/Right turn, Space start/stop");
+    TEXT_LINE("R radius, W wall, M music, V reverb, Left/Right turn, Space start/stop");
     TEXT_LINE("head cues: %s", cue_names[ui.cues & 3]);
     TEXT_LINE("distance %.2f m, pan %+.2f, orbit %s (%.1f rad/s), radius %.0f m", distance, pan, orbit ? "on" : "off",
               orbit_speed, ui.radius);
@@ -342,6 +348,7 @@ static void paint(HDC target)
         TEXT_LINE("wall: occlusion %.1f, gain x%.2f, at 5 kHz x%.2f", ui.occlusion,
                   powf(formulas.occlusion_gain, ui.occlusion), a3_source_hf_gain(&formulas, &moving));
     TEXT_LINE("music (stereo, relative to you): %s", ui.music ? "on" : "off");
+    TEXT_LINE("reverb (a large room, 2 s, the sound sending 40%%): %s", ui.reverb ? "on" : "off");
 
     /* the output level of the last buffer */
     int levels[2] = { (int)peak_left, (int)peak_right };
@@ -401,6 +408,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         case 'R': ui.radius = ui.radius > 0.0f ? 0.0f : 1.0f; break;
         case 'W': ui.occlusion = ui.occlusion >= 1.0f ? 0.0f : ui.occlusion + 0.5f; break;
         case 'M': ui.music = !ui.music; break;
+        case 'V': ui.reverb = !ui.reverb; break;
         case VK_SPACE: ui.playing = !ui.playing; break;
         case VK_LEFT: ui.heading -= PI / 12.0f; break;
         case VK_RIGHT: ui.heading += PI / 12.0f; break;
@@ -455,6 +463,8 @@ static void setup_mixer(void)
     sources[1].buffer = &music;
     sources[1].looping = 1;
     sources[1].relative = 1;
+    if (a3_reverb_init(&room, RATE, 1.5f, room_memory, 80000)) room.decay = 2.0f;
+    sources[0].reverb_send = 0.4f; /* heard only while the context has the reverb */
     a3_triple_init(&triple);
     for (int i = 0; i < 3; i++) slots[i] = ui;
 }
@@ -494,13 +504,14 @@ static int save_picture(const char *path)
 }
 
 /* No window: 1.5 s of the sound going round fast, with every head cue and Doppler, behind half a wall for the second
-   half, with the music, then a report of what was played and the pitch the Doppler shift gave it at its fastest
+   half, with the music and the reverb, then a report of what was played and the pitch the Doppler shift gave it at its fastest
    towards and away. */
 static int self_test(const char *report_path, const char *picture_path)
 {
     make_sound();
     ui.cues = A3_HEAD_ALL;
     ui.music = 1;
+    ui.reverb = 1;
     setup_mixer();
     ctx.listener.gain = 0.1f; /* quietly: it really plays */
     FILE *report = fopen(report_path, "w");

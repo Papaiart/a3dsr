@@ -192,6 +192,184 @@ float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain)
     return (float)(1.0 - 1.0 / (c + sqrt(c * c - 1.0)));
 }
 
+/*
+ * The reverb. Freeverb's lengths, in frames at 44.1 kHz: the combs, the allpasses, and how much longer the right ear's
+ * lines are. The early reflections: their times (milliseconds), gains and pans, from the closest wall to the farthest.
+ */
+static const float comb_tuning[A3_REVERB_COMBS] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+static const float allpass_tuning[A3_REVERB_ALLPASSES] = { 556, 441, 341, 225 };
+#define STEREO_SPREAD 23
+static const float tap_ms[A3_REVERB_TAPS] = { 4.3f, 8.9f, 13.7f, 19.1f, 24.7f, 31.3f };
+static const float tap_gain[A3_REVERB_TAPS] = { 0.5f, 0.42f, 0.35f, 0.3f, 0.25f, 0.2f };
+static const float tap_pan[A3_REVERB_TAPS] = { -0.6f, 0.7f, -0.3f, 0.4f, -0.8f, 0.5f };
+#define ALLPASS_FEEDBACK 0.5f
+#define LATE_INPUT (1.0f / A3_REVERB_COMBS) /* so a comb's first echo comes out as loud as it went in */
+
+static uint32_t reverb_frames(double frames_at_44k, uint32_t rate, float room)
+{
+    double frames = frames_at_44k * (double)rate / 44100.0 * (double)room + 0.5;
+    return frames >= 1.0 ? (uint32_t)frames : 1;
+}
+
+/* Works out the lengths of a reverb's lines; returns the floats they take, or 0 for a rate or room it cannot use. */
+static size_t reverb_layout(a3_reverb *reverb, uint32_t rate, float room)
+{
+    if (rate == 0 || !(room > 0.0f) || room > 64.0f) return 0;
+    size_t total = 0;
+    for (int ch = 0; ch < 2; ch++) {
+        for (int j = 0; j < A3_REVERB_COMBS; j++)
+            total += reverb->comb_length[ch][j] = reverb_frames(comb_tuning[j] + ch * STEREO_SPREAD, rate, room);
+        for (int j = 0; j < A3_REVERB_ALLPASSES; j++)
+            total += reverb->allpass_length[ch][j] = reverb_frames(allpass_tuning[j] + ch * STEREO_SPREAD, rate, room);
+    }
+    uint32_t longest = 0;
+    for (int k = 0; k < A3_REVERB_TAPS; k++) {
+        double frames = (double)tap_ms[k] * (double)rate * (double)room / 1000.0 + 0.5;
+        reverb->tap_delay[k] = (uint32_t)frames;
+        if (reverb->tap_delay[k] > longest) longest = reverb->tap_delay[k];
+    }
+    reverb->early_length = longest + 1; /* the frame just written and the longest delay behind it */
+    return total + reverb->early_length;
+}
+
+size_t a3_reverb_memory(uint32_t sample_rate, float room)
+{
+    a3_reverb layout;
+    return reverb_layout(&layout, sample_rate, room);
+}
+
+int a3_reverb_init(a3_reverb *reverb, uint32_t sample_rate, float room, float *memory, size_t floats)
+{
+    size_t need = a3_reverb_memory(sample_rate, room);
+    if (need == 0 || !memory || floats < need) return 0;
+    memset(reverb, 0, sizeof *reverb);
+    reverb_layout(reverb, sample_rate, room);
+    reverb->sample_rate = sample_rate;
+    reverb->ramp_frames = sample_rate / 200;
+    reverb->decay = 1.5f;
+    reverb->damping = 0.2f;
+    reverb->gain = 0.3f;
+    reverb->early_gain = 0.5f;
+    float *at = memory;
+    for (int ch = 0; ch < 2; ch++) {
+        for (int j = 0; j < A3_REVERB_COMBS; j++) {
+            reverb->comb[ch][j] = at;
+            at += reverb->comb_length[ch][j];
+        }
+        for (int j = 0; j < A3_REVERB_ALLPASSES; j++) {
+            reverb->allpass[ch][j] = at;
+            at += reverb->allpass_length[ch][j];
+        }
+    }
+    reverb->early = at;
+    for (int k = 0; k < A3_REVERB_TAPS; k++) {
+        float left, right;
+        a3_pan_gains(tap_pan[k], &left, &right);
+        reverb->tap_left[k] = tap_gain[k] * left;
+        reverb->tap_right[k] = tap_gain[k] * right;
+    }
+    memset(memory, 0, need * sizeof(float));
+    return 1;
+}
+
+void a3_reverb_clear(a3_reverb *reverb)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        for (int j = 0; j < A3_REVERB_COMBS; j++)
+            memset(reverb->comb[ch][j], 0, reverb->comb_length[ch][j] * sizeof(float));
+        for (int j = 0; j < A3_REVERB_ALLPASSES; j++)
+            memset(reverb->allpass[ch][j], 0, reverb->allpass_length[ch][j] * sizeof(float));
+    }
+    memset(reverb->early, 0, reverb->early_length * sizeof(float));
+    memset(reverb->comb_store, 0, sizeof reverb->comb_store);
+}
+
+/*
+ * Each frame: the input goes into the early line; the taps read it back, each into both ears at its own gains; the
+ * last tap's sample, scaled by LATE_INPUT, feeds the combs of both ears. A comb plays its line's oldest frame o, runs
+ * it through the damping low-pass (s = o (1 - damping) + s1 damping, so the low frequencies keep the full feedback)
+ * and writes back input + s * feedback. Freeverb's allpass: with b its line's oldest frame and x what comes in, it
+ * plays b - x and writes back x + b * 0.5.
+ */
+void a3_reverb_process(a3_reverb *reverb, const float *in, float *out, int frames)
+{
+    float feedback[2][A3_REVERB_COMBS];
+    for (int ch = 0; ch < 2; ch++)
+        for (int j = 0; j < A3_REVERB_COMBS; j++)
+            feedback[ch][j] = reverb->comb_feedback[ch][j] = reverb->decay > 0.0f
+                ? powf(10.0f, -3.0f * (float)reverb->comb_length[ch][j] / (reverb->decay * (float)reverb->sample_rate))
+                : 0.0f;
+    float damp = reverb->damping > 0.0f ? (reverb->damping < 0.95f ? reverb->damping : 0.95f) : 0.0f;
+    float keep = 1.0f - damp;
+
+    /* the levels: the first call starts where they are, later changes ramp from where the ramp is */
+    uint32_t ramp = reverb->ramp_frames;
+    if (!reverb->started) {
+        reverb->started = 1;
+        reverb->gain_start = reverb->gain_target = reverb->gain;
+        reverb->early_start = reverb->early_target = reverb->early_gain;
+        reverb->ramp_done = ramp;
+    } else if (reverb->gain != reverb->gain_target || reverb->early_gain != reverb->early_target) {
+        if (reverb->ramp_done < ramp) {
+            float t = (float)reverb->ramp_done * (1.0f / (float)ramp);
+            reverb->gain_start += (reverb->gain_target - reverb->gain_start) * t;
+            reverb->early_start += (reverb->early_target - reverb->early_start) * t;
+        } else {
+            reverb->gain_start = reverb->gain_target;
+            reverb->early_start = reverb->early_target;
+        }
+        reverb->gain_target = reverb->gain;
+        reverb->early_target = reverb->early_gain;
+        reverb->ramp_done = 0;
+    }
+    float inv_ramp = ramp ? 1.0f / (float)ramp : 0.0f;
+
+    uint32_t length = reverb->early_length;
+    for (int i = 0; i < frames; i++) {
+        uint32_t now = reverb->early_at;
+        reverb->early[now] = in[i];
+        float early_left = 0.0f, early_right = 0.0f, last = 0.0f;
+        for (int k = 0; k < A3_REVERB_TAPS; k++) {
+            uint32_t delay = reverb->tap_delay[k];
+            last = reverb->early[now >= delay ? now - delay : now + length - delay];
+            early_left += last * reverb->tap_left[k];
+            early_right += last * reverb->tap_right[k];
+        }
+        float late_in = last * LATE_INPUT, late[2];
+        for (int ch = 0; ch < 2; ch++) {
+            float sum = 0.0f;
+            for (int j = 0; j < A3_REVERB_COMBS; j++) {
+                float *line = reverb->comb[ch][j];
+                uint32_t at = reverb->comb_at[ch][j];
+                float o = line[at];
+                float store = o * keep + reverb->comb_store[ch][j] * damp;
+                reverb->comb_store[ch][j] = store;
+                line[at] = late_in + store * feedback[ch][j];
+                reverb->comb_at[ch][j] = at + 1 == reverb->comb_length[ch][j] ? 0 : at + 1;
+                sum += o;
+            }
+            for (int j = 0; j < A3_REVERB_ALLPASSES; j++) {
+                float *line = reverb->allpass[ch][j];
+                uint32_t at = reverb->allpass_at[ch][j];
+                float b = line[at], o = b - sum;
+                line[at] = sum + b * ALLPASS_FEEDBACK;
+                reverb->allpass_at[ch][j] = at + 1 == reverb->allpass_length[ch][j] ? 0 : at + 1;
+                sum = o;
+            }
+            late[ch] = sum;
+        }
+        float gain = reverb->gain_target, early = reverb->early_target;
+        if (reverb->ramp_done < ramp) {
+            float t = (float)(++reverb->ramp_done) * inv_ramp;
+            gain = reverb->gain_start + (reverb->gain_target - reverb->gain_start) * t;
+            early = reverb->early_start + (reverb->early_target - reverb->early_start) * t;
+        }
+        out[i * 2] += early * early_left + gain * late[0];
+        out[i * 2 + 1] += early * early_right + gain * late[1];
+        reverb->early_at = now + 1 == length ? 0 : now + 1;
+    }
+}
+
 /* The step after k frames of the voice's ramp, 32.32. */
 static uint64_t ramp_step(const a3_context *ctx, const a3_voice *voice, uint32_t k)
 {
@@ -223,6 +401,16 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
     float occlusion = clamp_unit(source->occlusion);
     if (occlusion > 0.0f) gain *= powf(ctx->occlusion_gain, occlusion);
     params[A3_PARAM_LOWPASS] = a3_lowpass_coefficient(ctx->sample_rate, hf_gain(ctx, source, distance));
+    params[A3_PARAM_SEND] = 0.0f;
+    if (ctx->reverb && source->reverb_send > 0.0f) { /* not faded by occlusion: the wall is between, the room is not */
+        float room = 1.0f;
+        if (ctx->reverb_rolloff != 0.0f) {
+            a3_source fading = *source;
+            fading.rolloff *= ctx->reverb_rolloff;
+            room = a3_distance_gain(&fading, distance);
+        }
+        params[A3_PARAM_SEND] = source->gain * listener->gain * source->reverb_send * room;
+    }
 
     uint32_t rate = source->buffer->sample_rate ? source->buffer->sample_rate : ctx->sample_rate;
     double speed = (double)rate / (double)ctx->sample_rate * (source->pitch > 0.0f ? source->pitch : 1.0f) *
@@ -447,14 +635,17 @@ static uint64_t delay_at_step(float frames, uint64_t step)
  * The voices that read between frames: a step other than 1, head cues, or the low-pass filter. One variant per set
  * of them: ITD reads each ear at its own delay (times the step, in buffer frames), SHADOW runs each ear through its
  * head shadow filter, LOWPASS through the low-pass filter (just one for a mono voice without head cues, whose ears
- * hear the same), STEREO reads the two channels of a stereo buffer, one for each ear. The head shadow filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a, through the bilinear
+ * hear the same), STEREO reads the two channels of a stereo buffer, one for each ear, and SEND adds the sound as it
+ * is read (not delayed, not filtered; a stereo buffer's two channels averaged) to the reverb bus. The head shadow
+ * filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a, through the bilinear
  * transform: y = b0 x + b1 x1 - a1 y1 with g = rate a / c, b0 = (1 + alpha g) / (1 + g), b1 = (1 - alpha g) /
  * (1 + g), a1 = (1 - g) / (1 + g). Its gain is 1 at DC and alpha at Nyquist; b0 and b1 are linear in alpha, so
  * alpha ramps like the gains. Frame i plays at ctx->positions[i]; origin is where ctx->window starts, 32.32.
  */
-#define GENERAL_VARIANT(name, ITD, SHADOW, LOWPASS, STEREO)                                                          \
-    static void name(const a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin)               \
+#define GENERAL_VARIANT(name, ITD, SHADOW, LOWPASS, STEREO, SEND)                                                    \
+    static void name(a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin)                     \
     {                                                                                                              \
+        float *send = ctx->send;                                                                                   \
         float inv_ramp = ctx->ramp_frames ? 1.0f / (float)ctx->ramp_frames : 0.0f;                                 \
         float g = (float)ctx->sample_rate * ctx->listener.head_radius / ctx->speed_of_sound;                       \
         float b_one = 1.0f / (1.0f + g), b_alpha = g / (1.0f + g), a1 = (1.0f - g) / (1.0f + g);                   \
@@ -467,7 +658,7 @@ static uint64_t delay_at_step(float frames, uint64_t step)
         /* the delays once the ramp is over, worked out once */                                                    \
         uint64_t still_left = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_LEFT], voice->step_target) : 0;     \
         uint64_t still_right = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_RIGHT], voice->step_target) : 0;   \
-        (void)b_one; (void)b_alpha; (void)a1; (void)still_left; (void)still_right; (void)window_right;                     (void)separate;                                                                                            \
+        (void)b_one; (void)b_alpha; (void)a1; (void)still_left; (void)still_right; (void)window_right;                     (void)separate; (void)send;                                                                                \
         for (int i = 0; i < frames; i++) {                                                                         \
             const float *p = voice->target;                                                                        \
             float ramped[A3_PARAM_COUNT];                                                                          \
@@ -479,7 +670,7 @@ static uint64_t delay_at_step(float frames, uint64_t step)
                 p = ramped;                                                                                        \
             }                                                                                                      \
             uint64_t at = (uint64_t)((int64_t)ctx->positions[i] - origin);                                         \
-            float left, right;                                                                                     \
+            float left, right, dry = 0.0f;                                                                         \
             if (ITD) {                                                                                             \
                 uint64_t delay_left = still_left, delay_right = still_right;                                       \
                 if (ramping) {                                                                                     \
@@ -489,12 +680,16 @@ static uint64_t delay_at_step(float frames, uint64_t step)
                 }                                                                                                  \
                 left = read_window(window, at - delay_left);                                                       \
                 right = read_window(window, at - delay_right);                                                     \
+                if (SEND) dry = read_window(window, at);                                                           \
             } else if (STEREO) {                                                                                   \
                 left = read_window(window, at);                                                                    \
                 right = read_window(window_right, at);                                                             \
+                dry = 0.5f * (left + right);                                                                       \
             } else {                                                                                               \
-                left = right = read_window(window, at);                                                            \
+                dry = left = right = read_window(window, at);                                                      \
             }                                                                                                      \
+            if (SEND) send[i] += dry * p[A3_PARAM_SEND];                                                           \
+            (void)dry;                                                                                             \
             if (SHADOW) {                                                                                          \
                 float shadow_l = p[A3_PARAM_SHADOW_LEFT] * b_alpha, shadow_r = p[A3_PARAM_SHADOW_RIGHT] * b_alpha; \
                 float y_left = (b_one + shadow_l) * left + (b_one - shadow_l) * in_left - a1 * out_left;           \
@@ -533,23 +728,39 @@ static uint64_t delay_at_step(float frames, uint64_t step)
             voice->prime = (uint8_t)prime;                                                                         \
         }                                                                                                          \
     }
-GENERAL_VARIANT(mix_read, 0, 0, 0, 0)
-GENERAL_VARIANT(mix_read_itd, 1, 0, 0, 0)
-GENERAL_VARIANT(mix_read_shadow, 0, 1, 0, 0)
-GENERAL_VARIANT(mix_read_all, 1, 1, 0, 0)
-GENERAL_VARIANT(mix_read_lowpass, 0, 0, 1, 0)
-GENERAL_VARIANT(mix_read_itd_lowpass, 1, 0, 1, 0)
-GENERAL_VARIANT(mix_read_shadow_lowpass, 0, 1, 1, 0)
-GENERAL_VARIANT(mix_read_all_lowpass, 1, 1, 1, 0)
-GENERAL_VARIANT(mix_read_stereo, 0, 0, 0, 1)
-GENERAL_VARIANT(mix_read_stereo_lowpass, 0, 0, 1, 1)
+GENERAL_VARIANT(mix_read, 0, 0, 0, 0, 0)
+GENERAL_VARIANT(mix_read_itd, 1, 0, 0, 0, 0)
+GENERAL_VARIANT(mix_read_shadow, 0, 1, 0, 0, 0)
+GENERAL_VARIANT(mix_read_all, 1, 1, 0, 0, 0)
+GENERAL_VARIANT(mix_read_lowpass, 0, 0, 1, 0, 0)
+GENERAL_VARIANT(mix_read_itd_lowpass, 1, 0, 1, 0, 0)
+GENERAL_VARIANT(mix_read_shadow_lowpass, 0, 1, 1, 0, 0)
+GENERAL_VARIANT(mix_read_all_lowpass, 1, 1, 1, 0, 0)
+GENERAL_VARIANT(mix_read_send, 0, 0, 0, 0, 1)
+GENERAL_VARIANT(mix_read_itd_send, 1, 0, 0, 0, 1)
+GENERAL_VARIANT(mix_read_shadow_send, 0, 1, 0, 0, 1)
+GENERAL_VARIANT(mix_read_all_send, 1, 1, 0, 0, 1)
+GENERAL_VARIANT(mix_read_lowpass_send, 0, 0, 1, 0, 1)
+GENERAL_VARIANT(mix_read_itd_lowpass_send, 1, 0, 1, 0, 1)
+GENERAL_VARIANT(mix_read_shadow_lowpass_send, 0, 1, 1, 0, 1)
+GENERAL_VARIANT(mix_read_all_lowpass_send, 1, 1, 1, 0, 1)
+GENERAL_VARIANT(mix_read_stereo, 0, 0, 0, 1, 0)
+GENERAL_VARIANT(mix_read_stereo_lowpass, 0, 0, 1, 1, 0)
+GENERAL_VARIANT(mix_read_stereo_send, 0, 0, 0, 1, 1)
+GENERAL_VARIANT(mix_read_stereo_lowpass_send, 0, 0, 1, 1, 1)
 #undef GENERAL_VARIANT
 
-typedef void (*general_mixer)(const a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin);
-/* by head cues (A3_HEAD_ITD 1, A3_HEAD_SHADOW 2), plus 4 with the low-pass filter */
-static const general_mixer mono_mixers[8] = {
+typedef void (*general_mixer)(a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin);
+/* by head cues (A3_HEAD_ITD 1, A3_HEAD_SHADOW 2), plus 4 with the low-pass filter, plus 8 with the send */
+static const general_mixer mono_mixers[16] = {
     mix_read, mix_read_itd, mix_read_shadow, mix_read_all,
-    mix_read_lowpass, mix_read_itd_lowpass, mix_read_shadow_lowpass, mix_read_all_lowpass
+    mix_read_lowpass, mix_read_itd_lowpass, mix_read_shadow_lowpass, mix_read_all_lowpass,
+    mix_read_send, mix_read_itd_send, mix_read_shadow_send, mix_read_all_send,
+    mix_read_lowpass_send, mix_read_itd_lowpass_send, mix_read_shadow_lowpass_send, mix_read_all_lowpass_send
+};
+/* plus 1 with the low-pass filter, plus 2 with the send */
+static const general_mixer stereo_mixers[4] = {
+    mix_read_stereo, mix_read_stereo_lowpass, mix_read_stereo_send, mix_read_stereo_lowpass_send
 };
 
 /* Whether the low-pass filter runs in this block: it is closed, or opening. Once it is open again it stops (a
@@ -558,6 +769,14 @@ static int lowpass_on(const a3_context *ctx, const a3_voice *voice)
 {
     if (voice->target[A3_PARAM_LOWPASS] != 1.0f) return 1;
     return voice->ramp_done < ctx->ramp_frames && voice->start[A3_PARAM_LOWPASS] != 1.0f;
+}
+
+/* Whether the voice sends to the reverb in this block: it does, or its send is fading out. Once the send is 0 it
+   stops (adding 0 to the bus changes nothing). */
+static int send_on(const a3_context *ctx, const a3_voice *voice)
+{
+    if (voice->target[A3_PARAM_SEND] != 0.0f) return 1;
+    return voice->ramp_done < ctx->ramp_frames && voice->start[A3_PARAM_SEND] != 0.0f;
 }
 
 /*
@@ -632,11 +851,12 @@ static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voic
         int64_t last = (int64_t)(ctx->positions[n - 1] >> 32) + 1;
         fill_window(ctx, source, voice, first, (int)(last - first + 1));
         int64_t origin = first * (int64_t)FIXED_ONE;
-        int lowpass = lowpass_on(ctx, voice);
+        int lowpass = lowpass_on(ctx, voice), sending = send_on(ctx, voice);
         if (stereo(source->buffer))
-            (lowpass ? mix_read_stereo_lowpass : mix_read_stereo)(ctx, voice, mix, n, origin);
+            stereo_mixers[(lowpass ? 1 : 0) | (sending ? 2 : 0)](ctx, voice, mix, n, origin);
         else
-            mono_mixers[(voice->head_cues & A3_HEAD_ALL) | (lowpass ? 4 : 0)](ctx, voice, mix, n, origin);
+            mono_mixers[(voice->head_cues & A3_HEAD_ALL) | (lowpass ? 4 : 0) | (sending ? 8 : 0)](ctx, voice, mix, n,
+                                                                                                 origin);
     }
 
     voice->ramp_done = k;
@@ -645,17 +865,19 @@ static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voic
 }
 
 /* A voice plays the plain way while its step is exactly 1 for the whole block, it is at a whole frame, and it has no
-   head cues and no low-pass filter. */
+   head cues, no low-pass filter and no reverb send. */
 static int plain(const a3_context *ctx, const a3_voice *voice)
 {
     int one = voice->step_target == FIXED_ONE && (voice->step_start == FIXED_ONE || voice->ramp_done >= ctx->ramp_frames);
-    return one && (uint32_t)voice->position == 0 && !(voice->head_cues & A3_HEAD_ALL) && !lowpass_on(ctx, voice);
+    return one && (uint32_t)voice->position == 0 && !(voice->head_cues & A3_HEAD_ALL) && !lowpass_on(ctx, voice) &&
+           !send_on(ctx, voice);
 }
 
-/* Mixes one block of every playing voice into ctx->mix, in source order. */
+/* Mixes one block of every playing voice into ctx->mix, in source order, then the reverb bus. */
 static void mix_block(a3_context *ctx, int frames)
 {
     memset(ctx->mix, 0, sizeof(float) * 2 * (size_t)frames);
+    if (ctx->reverb) memset(ctx->send, 0, sizeof(float) * (size_t)frames);
     for (int i = 0; i < ctx->source_count; i++) {
         a3_voice *voice = &ctx->voices[i];
         if (voice->play_count == 0 || voice->finished) continue;
@@ -664,6 +886,7 @@ static void mix_block(a3_context *ctx, int frames)
         else
             mix_general(ctx, &ctx->sources[i], voice, ctx->mix, frames);
     }
+    if (ctx->reverb) a3_reverb_process(ctx->reverb, ctx->send, ctx->mix, frames);
 }
 
 static void prepare(a3_context *ctx)

@@ -7,7 +7,7 @@ A3DSR mixes sound sources placed in 3D into a stereo buffer that you own and han
 however it wants it. The mixer allocates nothing, does no I/O, takes no locks and needs only the C standard
 library, so it can run straight from an audio callback, on a PC, in a browser or on a microcontroller with an FPU.
 
-Status: version 0.4, the fourth milestone of [the plan](docs/plan.md) (in Hungarian).
+Status: version 0.5, the fifth milestone of [the plan](docs/plan.md) (in Hungarian).
 
 ## Features
 
@@ -28,7 +28,10 @@ Status: version 0.4, the fourth milestone of [the plan](docs/plan.md) (in Hungar
   distance. The filter only runs when something is in the way
 - Stereo buffers for music, ambience and UI sounds: each channel to its own side, faded by distance and occlusion
   but not panned; and relative sources, placed around the listener so they follow it
-- Gain, delay, shadow, filter and playback speed changes slide over a short ramp (5 ms by default), so moving
+- Reverb: each source sends some of itself into one bus that goes through early reflections (six panned taps) and
+  a Freeverb-style late reverb (8 comb and 4 allpass filters per ear) whose decay time is set in seconds; the
+  reverb's memory is yours too, and a voice that sends nothing costs nothing more
+- Gain, delay, shadow, filter, send and playback speed changes slide over a short ramp (5 ms by default), so moving
   sources do not click and their pitch does not jump
 - Looping, one-shot and restartable sources, driven by a play counter the game owns
 - Byte-identical output however the mixing is split into calls: mixing 1000 frames at once gives the same bytes
@@ -39,9 +42,9 @@ Status: version 0.4, the fourth milestone of [the plan](docs/plan.md) (in Hungar
 - A lock-free triple buffer (`a3dsr_snapshot.h`, header-only) to hand the sources and the listener from the game
   thread to the audio thread with one atomic exchange
 - A Win32 demo with live output through waveOut: drag a sound around your head, switch the head cues and the
-  Doppler shift, put a wall in the way, and play music that stays with you
+  Doppler shift, put a wall in the way, play music that stays with you, and switch on a large room
 
-Coming next (see [docs/plan.md](docs/plan.md)): a reverb bus, voice limits with priorities, and WASAPI output.
+Coming next (see [docs/plan.md](docs/plan.md)): voice limits with priorities, then tuning and WASAPI output.
 
 ## Getting started
 
@@ -54,6 +57,7 @@ build/Release/a3dsr_flyby build/flyby2.wav sound.wav # the same with your own 48
 build/Release/a3dsr_flyby -head build/flyby_head.wav # with the head cues: for headphones
 build/Release/a3dsr_flyby -speed 30 build/fast.wav   # at 30 m/s: the Doppler shift is easy to hear
 build/Release/a3dsr_flyby -wall build/wall.wav       # behind a wall in the middle: duller and quieter
+build/Release/a3dsr_flyby -reverb build/hall.wav     # through a large hall: far away it is mostly reverb
 ```
 
 The Windows demo is a separate project that uses the engine from the outside:
@@ -86,13 +90,20 @@ sources[1].relative = 1;                        /* at (0, 0, 0) around the liste
 sources[1].looping = 1;
 sources[1].play_count++;
 
+static float room_memory[40000];                /* a3_reverb_memory(48000, 1) floats, about 29 000 */
+static a3_reverb room;
+a3_reverb_init(&room, 48000, 1.0f, room_memory, 40000);
+room.decay = 2.0f;                              /* seconds to fall by 60 dB */
+ctx.reverb = &room;
+sources[0].reverb_send = 0.3f;                  /* 30% of it into the room */
+
 /* every audio callback, or every game frame before mixing */
 ctx.listener.position = player_position;
 a3_mix_s16(&ctx, out, frames);                  /* out: frames * 2 samples, left, right */
 ```
 
-A **source** is what the game says (sound, position, velocity, gain, pitch, occlusion, distance model, looping,
-play counter). A **voice** is what the mixer remembers (where it is playing, its ramps). The game writes only sources
+A **source** is what the game says (sound, position, velocity, gain, pitch, occlusion, reverb send, distance
+model, looping, play counter). A **voice** is what the mixer remembers (where it is playing, its ramps). The game writes only sources
 and the listener, the mixer writes only voices. To mix on another thread, keep three copies of the sources and the
 listener and hand them over with `a3dsr_snapshot.h`:
 
@@ -123,10 +134,12 @@ with `a3dsr_bench` on one core of a desktop CPU (MSVC, Release):
 | panned, behind walls that keep moving (the low-pass filter running and ramping) | about 280 µs | about 36 |
 | with every head cue | about 450 µs | about 22 |
 | stereo, relative, still (not ramping) | about 72 µs | about 140 |
+| panned, each sending to the reverb (the reverb's share included) | about 300 µs | about 33 |
 
-A voice at its buffer's own rate, at a whole frame, without head cues and with nothing in the way, takes the plain
-path that copies samples; any other voice works out each frame's position, gathers the frames it reads into a
-window, interpolates and filters. Neither path is tuned yet (milestone 7).
+The reverb itself runs once per block whatever the number of voices: about 1.2 ms per second of audio, 0.12% of a
+core. A voice at its buffer's own rate, at a whole frame, without head cues, with nothing in the way and sending
+nothing to the reverb, takes the plain path that copies samples; any other voice works out each frame's position,
+gathers the frames it reads into a window, interpolates and filters. Neither path is tuned yet (milestone 7).
 
 ## Files
 
@@ -135,7 +148,7 @@ window, interpolates and filters. Neither path is tuned yet (milestone 7).
 | `a3dsr.h`, `a3dsr.c` | the mixer: no allocation, no I/O |
 | `a3dsr_snapshot.h` | the triple buffer for handing parameters to the audio thread (header-only, compiler atomics) |
 | `a3dsr_wav.h`, `a3dsr_wav.c` | the WAV loader (allocates through `A3DSR_REALLOC` / `A3DSR_FREE`) and header writer |
-| `examples/flyby.c` | a source flying past (at any speed, with the Doppler shift, behind a wall), rendered to a WAV file |
+| `examples/flyby.c` | a source flying past (at any speed, with the Doppler shift, behind a wall, in a hall), rendered to a WAV file |
 | `examples/bench.c` | the benchmark above |
 | `win32_demo/` | the Windows demo, live through waveOut (a separate CMake project) |
 | `tests/` | the tests, with expected values worked out by hand; `ctest` writes WAV files to `build/test_output` |

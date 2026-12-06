@@ -5,7 +5,7 @@
 /*
  * A sound flying past the listener, rendered to a WAV file.
  *
- *   a3dsr_flyby [-head] [-speed <m/s>] [-wall] <output.wav> [sound.wav]
+ *   a3dsr_flyby [-head] [-speed <m/s>] [-wall] [-reverb] <output.wav> [sound.wav]
  *
  * The source passes from 30 m on the left to 30 m on the right, 2 m in front of the listener, at 7.5 m/s (8
  * seconds) or the speed given, with its velocity set, so its pitch drops as it goes by (Doppler): at 30 m/s, by
@@ -13,7 +13,8 @@
  * sound is a generated engine-like buzz, or any WAV file (loaded as mono, looped, resampled from its own rate).
  * With -head it is placed by the head cues (interaural delay and head shadow) instead of panning: listen with
  * headphones. With -wall it passes behind a 10 m wall in the middle (occlusion 1, fading in and out over 2 m at
- * either end), so it goes dull and quieter right where it would be loudest.
+ * either end), so it goes dull and quieter right where it would be loudest. With -reverb it flies through a large
+ * hall (room 2, 2.5 s): far away it is mostly reverb, close by mostly itself.
  */
 #include "a3dsr.h"
 #include "a3dsr_wav.h"
@@ -74,13 +75,15 @@ static int write_file(const char *path, const int16_t *samples, uint32_t frames)
 
 int main(int argc, char **argv)
 {
-    int head = 0, wall = 0;
+    int head = 0, wall = 0, reverb = 0;
     float speed = 7.5f;
     while (argc > 1 && argv[1][0] == '-') {
         if (strcmp(argv[1], "-head") == 0) {
             head = 1;
         } else if (strcmp(argv[1], "-wall") == 0) {
             wall = 1;
+        } else if (strcmp(argv[1], "-reverb") == 0) {
+            reverb = 1;
         } else if (strcmp(argv[1], "-speed") == 0 && argc > 2) {
             speed = (float)atof(argv[2]);
             argc--;
@@ -92,7 +95,7 @@ int main(int argc, char **argv)
         argv++;
     }
     if (argc < 2 || !(speed >= PASS / MAX_SECONDS)) {
-        printf("usage: a3dsr_flyby [-head] [-speed <m/s, at least %.2f>] [-wall] <output.wav> [sound.wav]\n",
+        printf("usage: a3dsr_flyby [-head] [-speed <m/s, at least %.2f>] [-wall] [-reverb] <output.wav> [sound.wav]\n",
                PASS / MAX_SECONDS);
         return 1;
     }
@@ -126,6 +129,13 @@ int main(int argc, char **argv)
     source->play_count = 1;
     if (head) source->head_cues = A3_HEAD_ALL;
     source->velocity = a3_vec3_make(speed, 0.0f, 0.0f);
+    static float hall_memory[80000];
+    a3_reverb hall;
+    if (reverb && a3_reverb_init(&hall, RATE, 2.0f, hall_memory, 80000)) {
+        hall.decay = 2.5f;
+        ctx.reverb = &hall;
+        source->reverb_send = 0.4f;
+    }
 
     float pitch[8];
     for (int done = 0; done < frames; done += STEP) {

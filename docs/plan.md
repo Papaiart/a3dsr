@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1–4. mérföldkő kész** (lásd a végén).
+Állapot: az **1–5. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -218,7 +218,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | 2 | ITD/ILD és fejárnyék-szűrő, forrássugár szerint szűkülő irány; Win32 demo waveOut-tal | **kész** |
 | 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | **kész** |
 | 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | **kész** |
-| 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | |
+| 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | **kész** |
 | 6 | Hangkorlát és prioritások, virtuális hangok | |
 | 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | |
 
@@ -430,3 +430,69 @@ Példák: a `flyby` `-wall` kapcsolója egy 10 m-es falat tesz a pálya közepé
 leghangosabb lenne, ott tompa és feleakkora. A Win32 demóban W falat tesz a hang és a hallgató közé (0 / 0,5 / 1),
 M egy relatív sztereó zenét kapcsol, amely forduláskor is a fejben marad; a szöveg mutatja, mennyi marad az
 erősítésből és az 5 kHz-es magasakból.
+
+## Az 5. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **A korai visszaverődések nincsenek szűrve**, csak késleltetve, halkítva és pánozva: hat koppintás egy
+  késleltetővonalon. A szűrés (a falak elnyelése) a késő utózengés csillapításában van; külön szűrő a koppintásokon
+  nem hallatszana annyit, amennyibe kerül.
+- **A „szoba” egyetlen szám, a méret** (`room`, 1 = a Freeverb hosszai, 25–37 ms-os fésűk), és csak az
+  inicializáláskor számít, mert a vonalak hossza a memóriát szabja meg. A lecsengési idő (`decay`, másodperc), a
+  csillapítás és a két szint viszont bármikor állítható.
+- **A visszacsatolást a lecsengési időből számoljuk**, nem a Freeverb `roomsize` szorzójából: minden fésű
+  visszacsatolása 10^(−3 · hossz / (decay · frekvencia)), így mindegyik pontosan `decay` másodperc alatt csillapodik
+  60 dB-t (mély hangokon; a csillapítás a magasakat hamarabb viszi el). Ez fizikai mennyiség, és a teszt meg is
+  méri.
+- **A küldés nem halkul a távolsággal** (alapból), mint az OpenAL EFX „room rolloff” 0-ja: egy szobában az
+  utózengés mindenhol nagyjából egyformán hangos, ezért a távoli hang főleg utózengés – ez a távolság egyik fő
+  jele. A `ctx->reverb_rolloff` ezt hangolja (a forrás saját modellje, a rolloff ennyiszerese).
+- **A küldést az elzárás nem érinti, és a fejmodell meg az aluláteresztő előtt vesszük le**: a fal a forrás és
+  a hallgató között van, nem a forrás és a szoba között. Ha a hang egy másik szobában szól, a játék a
+  `reverb_send`-et veheti le. Sztereó forrásnál a két csatorna átlaga megy a buszra.
+- **A szintek (`gain`, `early_gain`) rámpáznak**, mint a hangok erősítése (5 ms), hogy egy szobaváltás ne
+  kattanjon; a lecsengés és a csillapítás azonnal hat (a visszacsatolás változása nem kattan).
+
+A modell:
+
+- A busz mono, blokkonként a kontextusban (`ctx->send`). Minden hang `forrás erősítés · hallgató erősítés ·
+  reverb_send` arányban küld (plusz a `reverb_rolloff`-os távolság), a küldés erősítése is rámpázó paraméter
+  (`A3_PARAM_SEND`). A hangok után a busz egyszer megy át a visszhangon, és a sztereó kimenete hozzáadódik a
+  keveréshez.
+- Korai visszaverődések: 4,3, 8,9, 13,7, 19,1, 24,7 és 31,3 ms (szorozva a mérettel), erősítésük 0,5-től 0,2-ig
+  csökken, felváltva balra és jobbra pánozva (equal-power, mint a források).
+- Késő utózengés az utolsó koppintástól (31,3 ms előkésleltetés), 1/8-os bemenettel: fülenként 8 párhuzamos fésű
+  (a kimenetük egy egypólusú aluláteresztőn át megy vissza: ez a csillapítás, DC-n 1, így a mélyek a teljes
+  visszacsatolást kapják), utánuk 4 soros Freeverb-mindentáteresztő (`b − x` ki, `x + b/2` vissza). A jobb fül
+  vonalai 23 frame-mel hosszabbak (44,1 kHz-en), hogy a két fül ne ugyanazt hallja.
+- Memória: a hívó adja, `a3_reverb_memory(frekvencia, méret)` lebegőpontos számot (48 kHz-en, 1-es méretnél
+  ~29 000, 117 KB). A `a3_reverb_clear` elnémítja (szobaváltáshoz).
+- Ha a kontextusnak nincs visszhangja, a küldés 0, és a hang az eddigi úton megy: bekapcsolt visszhang nélkül a
+  kimenet bájtra ugyanaz, mint a 4. mérföldkőben. A küldő hang az általános úton szól (mint a szűrt); az általános
+  úton így hangonként húsz ciklusváltozat van.
+
+Tesztek (`test_reverb`, 34 ellenőrzés): a vonalak hossza és a memória 44,1 kHz-en (26 831 lebegőpontos szám,
+fél frekvencián kétszeres mérettel ugyanannyi), a túl kicsi memória; egy impulzus korai visszaverődései pontosan a
+helyükön és a két fül erősítésével (pl. 190 frame-nél 0,4755283 és 0,1545085), köztük csend; a késő utózengés első
+visszhangjai (balra 2496 és 2568, jobbra 23 frame-mel később, pontosan 1/8); a visszacsatolás mindkét fülön;
+állandó bemenetre a beállt szint mindkét fülön, csillapítással és nélküle ugyanaz (fésű: (x/8) / (1 − g),
+mindentáteresztő: x); a lecsengési idő mérve (1 s-nál −60, 2 s-nál −30 dB másodpercenként, ±2 dB); a csillapítás
+kevesebb farkat hagy; a szint rámpája, félúton megfordítva; az elnémítás. A keverőben: a küldés erősítése
+(hallgató, `reverb_rolloff`, az elzárás nem számít, visszhang nélkül 0), és bájtra összevetve azzal, amit a
+visszhang külön futtatva ad a küldött hangra: monó, fejmodellel (késleltetés nélküli küldés), elzárva (szűretlen
+küldés), sztereó (a két csatorna átlaga), és egy elhalkuló küldés frame-ről frame-re; bájtra azonos kimenet
+bármilyen darabolásnál.
+
+Szándékos hibák (28): mindet elkapják, kettő kivételével, amelyek egyenértékűek (nem változtatnak a kimeneten): a
+négy mindentáteresztő kimenetének előjele (négy előjelváltás kiejti egymást), és az első hívás szintjének
+kezdőértéke (sosem olvassuk). Három elsőre túlélt, ezekre utólag került teszt: a jobb fül visszacsatolása a bal fül
+hosszaiból, a félúton megfordított szint-rámpa a célértékből indulva, és az elhalkuló küldés, amely azonnal megáll.
+
+Mérés (`bench`, 64 mozgó forrás): pánozva, mindegyik küld a visszhangba ~300 µs hangonként egy másodpercnyi
+hangra (~33 hang egy mag 1%-ából), ebből maga a visszhang ~1,2 ms másodpercenként (egy mag 0,12%-a), a hangok
+számától függetlenül. A küldő hangok az általános úton mennek: egy küldős egyszerű út a 7. mérföldkő dolga.
+
+Példák: a `flyby` `-reverb` kapcsolója egy nagy csarnokon (méret 2, 2,5 s) viszi át a hangot: messze főleg
+utózengés, közel főleg maga a hang. A Win32 demóban V kapcsol egy nagy szobát (2 s), amelybe a mozgatott hang
+40%-ot küld.

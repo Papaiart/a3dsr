@@ -22,6 +22,7 @@ The sound is a loop of short noise bursts over a low buzz (or your own 48 kHz WA
 | R | the sound's radius: a point, or 1 m (it surrounds you when it comes closer) |
 | W | a wall between you and the sound: none, half (occlusion 0.5), whole (occlusion 1: half the gain, a tenth at 5 kHz) |
 | M | music on / off: a stereo loop played relative to you, so it stays in your head as you turn |
+| V | reverb on / off: a large room (decay 2 s) the sound sends 40% of itself to |
 | Left, Right | turn your head by 15 degrees |
 | Space | start / stop the sound |
 | Esc | quit |
@@ -37,5 +38,5 @@ audio thread, woken by waveOut when a 10 ms buffer is done, takes the newest con
 the next buffer. Eight buffers are queued (80 ms), which waveOut needs.
 
 `a3dsr_win32_demo -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window (the sound
-orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music), writes how many buffers it played, their peaks and the range of
+orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music and the reverb), writes how many buffers it played, their peaks and the range of
 the Doppler pitch, and draws what the window would show.
