@@ -26,7 +26,7 @@ static float outf[MAX_FRAMES * 2];
 
 /* constant buffers */
 static int16_t samples_a[MAX_FRAMES], samples_b[MAX_FRAMES];
-static a3_buffer buffer_a = { samples_a, MAX_FRAMES, RATE }, buffer_b = { samples_b, MAX_FRAMES, RATE };
+static a3_buffer buffer_a = { samples_a, MAX_FRAMES, RATE, 1 }, buffer_b = { samples_b, MAX_FRAMES, RATE, 1 };
 
 static void fill(int16_t *samples, int16_t value)
 {
@@ -181,7 +181,7 @@ static void test_sums_and_limits(void)
     static int16_t ramp[MAX_FRAMES];
     for (int i = 0; i < MAX_FRAMES; i++) ramp[i] = (int16_t)(i * 16 - 32768);
     ramp[MAX_FRAMES - 1] = 32767;
-    a3_buffer ramp_buffer = { ramp, MAX_FRAMES, RATE };
+    a3_buffer ramp_buffer = { ramp, MAX_FRAMES, RATE, 1 };
     play(0, &ramp_buffer, 1, 0, 0);
     a3_mix_s16(&ctx, out16, MAX_FRAMES);
     int exact = 1;
@@ -192,7 +192,7 @@ static void test_sums_and_limits(void)
 static void test_playback(void)
 {
     static int16_t three[3] = { 1000, 2000, 3000 };
-    a3_buffer short_buffer = { three, 3, RATE };
+    a3_buffer short_buffer = { three, 3, RATE, 1 };
 
     /* Looping: 1000, 2000, 3000, 1000, ... and never finished. */
     reset();
@@ -247,7 +247,7 @@ static void test_playback(void)
     /* No buffer, or an empty one: silent. */
     reset();
     play(0, NULL, 1, 0, 0);
-    a3_buffer empty = { three, 0, RATE };
+    a3_buffer empty = { three, 0, RATE, 1 };
     play(1, &empty, 1, 0, 0);
     a3_mix_s16(&ctx, out16, 4);
     EXPECT_ALL(4, 0, 0);
@@ -326,7 +326,7 @@ static void render_moving(float *dst, int frames, int step, const int *sizes, in
         seed = seed * 1664525u + 1013904223u;
         noise[i] = (int16_t)(seed >> 16);
     }
-    static a3_buffer noise_buffer = { noise, 1000, RATE };
+    static a3_buffer noise_buffer = { noise, 1000, RATE, 1 };
     reset();
     ctx.ramp_frames = 240;
     a3_source *s = &sources[0];
@@ -370,7 +370,7 @@ static void write_circle(const char *folder)
         float phase = (float)i / (float)(RATE / 100);
         tone[i] = (int16_t)(8000.0f * (2.0f * phase - 1.0f)); /* a sawtooth, easy to place */
     }
-    static a3_buffer tone_buffer = { tone, RATE / 100, RATE };
+    static a3_buffer tone_buffer = { tone, RATE / 100, RATE, 1 };
     static int16_t wav[RATE * 2 * 2];
     reset();
     ctx.ramp_frames = RATE / 200;

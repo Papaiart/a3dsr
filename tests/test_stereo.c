@@ -222,7 +222,7 @@ static void test_relative(void)
        it faces: all right, 16384 * 0.5 = 8192. The same source not relative is 9 m behind it, in the middle. */
     static int16_t level[16];
     for (int i = 0; i < 16; i++) level[i] = 16384;
-    static a3_buffer level_buffer = { level, 16, RATE };
+    static a3_buffer level_buffer = { level, 16, RATE, 1 };
     reset();
     ctx.listener.position = a3_vec3_make(10, 0, 0);
     ctx.listener.forward = a3_vec3_make(1, 0, 0);
@@ -272,7 +272,7 @@ static void render_pass(float *dst, int frames, const int *sizes, int size_count
         pair[i * 2 + 1] = (int16_t)(8000.0f * sinf((float)i * 0.047f));
     }
     for (int i = 0; i < 700; i++) tone[i] = (int16_t)((i * 29 % 160 - 80) * 100);
-    static a3_buffer pair_buffer = { pair, 1500, RATE, 2 }, tone_buffer = { tone, 700, RATE };
+    static a3_buffer pair_buffer = { pair, 1500, RATE, 2 }, tone_buffer = { tone, 700, RATE, 1 };
     for (int i = 0; i < 2; i++) a3_source_init(&sources[i]);
     a3_init(&ctx, RATE, sources, voices, 2);
     ctx.ramp_frames = 240;
@@ -322,7 +322,7 @@ static void write_stereo(const char *folder)
         music[i * 2 + 1] = (int16_t)(5000.0f * sinf(2.0f * 3.14159265f * 6.0f * (float)i / (float)(RATE / 50)));
     }
     for (int i = 0; i < RATE / 100; i++) buzz[i] = (int16_t)((i * 200 / (RATE / 100) - 100) * 120);
-    static a3_buffer music_buffer = { music, RATE / 50, RATE, 2 }, buzz_buffer = { buzz, RATE / 100, RATE };
+    static a3_buffer music_buffer = { music, RATE / 50, RATE, 2 }, buzz_buffer = { buzz, RATE / 100, RATE, 1 };
     static int16_t wav[RATE * 4 * 2];
     for (int i = 0; i < 2; i++) a3_source_init(&sources[i]);
     a3_init(&ctx, RATE, sources, voices, 2);

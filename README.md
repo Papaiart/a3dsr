@@ -1,5 +1,7 @@
 # A3DSR
 
+[![CI](https://github.com/Papaiart/a3dsr/actions/workflows/ci.yml/badge.svg)](https://github.com/Papaiart/a3dsr/actions/workflows/ci.yml)
+
 **A small, portable 3D audio mixer in C99** by [PapaiArt](https://github.com/Papaiart), the sound-side sibling of
 [R3DSR](https://github.com/Papaiart/r3dsr).
 
@@ -7,7 +9,7 @@ A3DSR mixes sound sources placed in 3D into a stereo buffer that you own and han
 however it wants it. The mixer allocates nothing, does no I/O, takes no locks and needs only the C standard
 library, so it can run straight from an audio callback, on a PC, in a browser or on a microcontroller with an FPU.
 
-Status: version 0.7, the seventh milestone of [the plan](docs/plan.md) (in Hungarian).
+Status: version 0.8, the eighth milestone of [the plan](docs/plan.md) (in Hungarian).
 
 ## Features
 
@@ -40,6 +42,9 @@ Status: version 0.7, the seventh milestone of [the plan](docs/plan.md) (in Hunga
 - Looping, one-shot and restartable sources, driven by a play counter the game owns
 - Byte-identical output however the mixing is split into calls: mixing 1000 frames at once gives the same bytes
   as mixing them 7 at a time
+- Byte-identical output on every platform: the mixer has its own cos, asin, acos and pow, so MSVC, GCC and Clang,
+  on x64, x86 and ARM, give the same bytes; CI checks it on Windows, Linux and macOS (see
+  [Portability](#portability))
 - Mixing on several threads with the same bytes as on one: the engine starts no threads, but your threads can
   each mix a share of the voices of a block, with a small scratch (`a3_worker`) of their own
 - An optional WAV loader: PCM 8/16/24/32-bit and float, mono or stereo (optionally mixed down), extensible
@@ -53,7 +58,7 @@ Status: version 0.7, the seventh milestone of [the plan](docs/plan.md) (in Hunga
 - How to connect it to SDL, miniaudio, WASAPI, waveOut or a microcontroller's I2S DMA:
   [docs/platforms.md](docs/platforms.md)
 
-All seven milestones of [the plan](docs/plan.md) are done.
+All eight milestones of [the plan](docs/plan.md) are done.
 
 ## Getting started
 
@@ -78,6 +83,10 @@ win32_demo/build/Release/a3dsr_win32_demo.exe [-waveout] [sound.wav]
 ```
 
 For other outputs (SDL, miniaudio, a microcontroller) see [docs/platforms.md](docs/platforms.md).
+
+Two more build options, for GCC and Clang: `-DA3DSR_SANITIZE=ON` builds everything with AddressSanitizer and
+UndefinedBehaviorSanitizer, and `-DA3DSR_FUZZ=ON` (Clang) builds `a3dsr_fuzz_wav`, a libFuzzer target for the WAV
+loader.
 
 ```c
 #include "a3dsr.h"
@@ -145,7 +154,7 @@ with `a3dsr_bench` on a desktop CPU (MSVC, Release, wall clock):
 |---|---|---|---|
 | panned, at the buffer's own rate | about 78 µs | about 130 | about 76 µs |
 | panned, with Doppler (reading between frames, the step ramping) | about 172 µs | about 58 | about 275 µs |
-| panned, behind walls that keep moving (the low-pass filter running and ramping) | about 150 µs | about 67 | about 280 µs |
+| panned, behind walls that keep moving (the low-pass filter running and ramping) | about 155 µs | about 65 | about 280 µs |
 | with every head cue | about 330 µs | about 30 | about 450 µs |
 | stereo, relative, still (not ramping) | about 75 µs | about 130 | about 72 µs |
 | panned, each sending to the reverb (the reverb's share included) | about 140 µs | about 70 | about 300 µs |
@@ -156,8 +165,9 @@ core. A voice at its buffer's own rate, at a whole frame, without head cues, wit
 nothing to the reverb, takes the plain path that copies samples. Any other voice takes the general path: it works
 out each frame's position, gathers the frames it reads into a window, interpolates and filters. The general path
 computes only the parameters its variant needs, each frame by frame only while it ramps; at a step of exactly 1
-from a whole frame it reads the window without interpolating. Every one of these shortcuts gives the same bytes as the long way round:
-the benchmark's checksums have not changed since 0.6. There is no SIMD: the core stays portable C99.
+from a whole frame it reads the window without interpolating. Every one of these shortcuts gives the same bytes as
+the long way round (the benchmark's checksums did not change with them). There is no SIMD: the core stays portable
+C99.
 
 With a voice limit of 16 the 64 sources cost about a third of what they cost all heard: the 48 virtual voices, the
 fades and the choice (made at every call, as the sources keep moving) add to what the 16 heard cost. A virtual
@@ -178,6 +188,31 @@ times faster. The threads must also be awake: waking them from sleep at every bl
 save, so the pool in `examples/threads.h` spins a little before it sleeps. Threads pay off with many expensive
 voices (head cues, Doppler, filters); a few plain voices are better mixed on one thread.
 
+## Portability
+
+The mixer gives the same bytes on every platform, not only on the one it was tested on. The C libraries' `cosf`,
+`asinf`, `acosf` and `powf` differ in their last bit from one library to the next (MSVC's and glibc's on 1 to 6%
+of their inputs), so the mixer has its own, made of `+`, `-`, `*`, `/` and `sqrt`, which IEEE 754 rounds the same
+everywhere. They run once per voice per mix call, not per sample, and are within 1 to 2.4 ulp (pow within half an ulp).
+Three things must hold for it:
+
+- `float` and `double` are IEEE single and double, evaluated at their own precision: x64, x86 with SSE2, ARM,
+  RISC-V. Not the x87 (32-bit x86 built without SSE2). On 32-bit x86, MSVC would do arithmetic on a returned
+  `float` in the x87 at double precision, so there the mixer's own functions are `__vectorcall`.
+- Multiply-adds are not contracted into FMAs (which round once where the source rounds twice). `a3dsr.c` turns
+  contraction off itself with a pragma, and the CMake build passes `-ffp-contract=off` too. Never build it with
+  `-ffast-math` or `/fp:fast`.
+- The mixing thread does not flush denormals to zero (FTZ / DAZ in the SSE control register, or the FZ bit of an
+  ARM FPU).
+
+`test_reference` hashes the helper functions over many inputs and every byte of two busy scenes that use every
+feature; the scenes are made without the C library's sin and cos. CI
+([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs it and the other tests on Windows (MSVC: x64, x86,
+ARM64), Linux (GCC and Clang: x64, x86, ARM64, and 32-bit ARM under QEMU) and macOS (Apple Clang, ARM64), and checks
+that the mixer builds for a Cortex-M4 with `arm-none-eabi-gcc`. It also runs every test under AddressSanitizer and
+UndefinedBehaviorSanitizer (GCC and Clang), three million mutated WAV files through the loader, and a minute of
+libFuzzer.
+
 ## Files
 
 | File | What |
@@ -190,6 +225,9 @@ voices (head cues, Doppler, filters); a few plain voices are better mixed on one
 | `examples/threads.h` | a small thread pool (Win32 or POSIX threads) that mixes the voices on several threads, for the benchmark and the tests |
 | `win32_demo/` | the Windows demo, live through WASAPI or waveOut (a separate CMake project) |
 | `tests/` | the tests, with expected values worked out by hand; `ctest` writes WAV files to `build/test_output` |
+| `tests/test_reference.c` | hashes of the mixer's output, the same on every platform |
+| `tests/fuzz_wav.c` | the WAV loader fed mutated files (a test), or a libFuzzer target |
+| `.github/workflows/ci.yml` | the builds and tests on Windows, Linux and macOS, the sanitizers, fuzzing, a Cortex-M4 build |
 | `docs/platforms.md` | connecting the mixer to SDL, miniaudio, WASAPI, waveOut or a microcontroller, and mixing on several threads |
 | `docs/plan.md` | the design and the milestones (Hungarian) |
 

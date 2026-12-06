@@ -15,6 +15,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* for the helpers a test may not use (GCC and Clang warn about unused static functions) */
+#if defined(__GNUC__)
+#define TEST_UNUSED __attribute__((unused))
+#else
+#define TEST_UNUSED
+#endif
+
 static int checks, failures;
 
 static void check(int ok, const char *file, int line, const char *format, ...)
@@ -31,7 +38,7 @@ static void check(int ok, const char *file, int line, const char *format, ...)
 }
 #define CHECK(cond, ...) check((cond) != 0, __FILE__, __LINE__, __VA_ARGS__)
 
-static int close_to(float a, float b, float eps) { return fabsf(a - b) <= eps; }
+TEST_UNUSED static int close_to(float a, float b, float eps) { return fabsf(a - b) <= eps; }
 
 static int finish(const char *name)
 {
@@ -40,7 +47,7 @@ static int finish(const char *name)
 }
 
 /* Writes interleaved 16-bit samples as a WAV file in folder; returns 1 on success. */
-static int write_wav(const char *folder, const char *name, const int16_t *samples, int channels,
+TEST_UNUSED static int write_wav(const char *folder, const char *name, const int16_t *samples, int channels,
                      uint32_t sample_rate, uint32_t frames)
 {
     char path[1024];

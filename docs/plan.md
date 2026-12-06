@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1–7. mérföldkő kész** (lásd a végén).
+Állapot: az **1–8. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -50,9 +50,10 @@ szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, 
 | Blokkméret | `A3_BLOCK_FRAMES` = 256 frame, a kontextusban levő akkumulátor | 2 KB, belefér az L1-be; a hívás hossza tetszőleges, belül darabolunk |
 | Paraméter-rámpa | `ramp_frames`, alapból a frekvencia / 200 (5 ms) | az erősítés lineárisan csúszik az új értékre, így nincs „cipzárzaj” (zipper noise) |
 
-**Determinizmus és lebegőpont:** a mag nem használ `/fp:fast`-ot és nem enged FMA-összevonást (GCC/Clang:
-`-ffp-contract=off`, MSVC: az alap `/fp:precise`). A `sinf`/`cosf`/`powf` hangonként és blokkonként egyszer fut,
-nem mintánként; ezek ugyanazon a platformon determinisztikusak.
+**Determinizmus és lebegőpont:** a mag nem használ `/fp:fast`-ot és nem enged FMA-összevonást (pragmával maga
+kapcsolja ki, a CMake is átadja a `-ffp-contract=off`-ot; MSVC-n az alap `/fp:precise` sem von össze). A 8.
+mérföldkőtől saját `cos`/`asin`/`acos`/`pow` függvényei vannak (a C-könyvtárakéi platformonként 1 ulp-vel
+eltérnek), így a kimenet minden IEEE-s platformon bájtra azonos, nem csak ugyanazon (lásd a 8. mérföldkőnél).
 
 **A rámpa nem függ a hívások darabolásától:** egy rámpa a kezdőértékből (`start`) és az eltelt frame-ek számából
 (`k`) számol: `g = start + (cél - start) * k / ramp_frames`. Nem lépésenként adogatunk össze, így mindegy, hány
@@ -209,8 +210,8 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 - **WAV kimeneti fájlok** a `build/test_output` mappába, meghallgatásra (pl. a teszt áthaladó forrása).
 - Minden tesztet egyszer „eltörünk”: elrontjuk az őrzött kódot (pl. felcseréljük a bal és jobb csatornát,
   kihagyjuk a vágást), és megnézzük, hogy elbukik.
-- Később: egy referencia-renderelés hash-e (pl. a `flyby` kimenetéé), hogy a nem szándékos változás azonnal
-  látszódjon; és a WAV-betöltő fuzzolása.
+- Referencia-hash (`test_reference`, 8. mérföldkő): két, mindent használó jelenet minden bájtja, minden platformon
+  ugyanaz; és a WAV-betöltő fuzzolása (`fuzz_wav.c`: teszt és libFuzzer-cél).
 
 ## Mérföldkövek
 
@@ -223,6 +224,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | **kész** |
 | 6 | Hangkorlát és prioritások, virtuális hangok | **kész** |
 | 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | **kész** |
+| 8 | Hordozhatóság: GCC/Clang figyelmeztetések nélkül, platformfüggetlenül bájtra azonos kimenet (saját matematika), referencia-hash teszt, fuzzolás és sanitizerek, CI Windowson, Linuxon és macOS-en (x64, x86, ARM), Cortex-M4 build | **kész** |
 
 ## Az 1. mérföldkő részletei
 
@@ -646,3 +648,72 @@ amíg a lépés még rámpázik, a rámpa egy frame-mel rövidebb vége, és a l
 rámpán.
 
 Mérés: a README teljesítményoldala az új számokkal és a szálak skálázódásával.
+
+## A 8. mérföldkő részletei
+
+A cél: ami eddig csak Windowson, MSVC-vel fordult és futott, az fusson és ugyanazt adja mindenhol.
+
+- **GCC 15 és Clang 21 (Linux, WSL) figyelmeztetés nélkül** fordítja, a `-Wall -Wextra`-n túl
+  `-Wpedantic -Wshadow -Wconversion`-nel is. Ehhez: az `a3_buffer` kezdőértékei a tesztekben megkapták a `channels` mezőt, a
+  tesztek nem használt segédfüggvényei `unused` jelölést, és két `int` → `float` konverzió kiírt lett.
+- **Linuxon a kimenet nem volt bájtra azonos a Windowsossal.** A bench régi ellenőrzőösszege ezt el is takarta:
+  10 ms-onként csak két mintát vett bele. Az ok: a C-könyvtárak `cosf`, `asinf`, `acosf`, `powf` és `cos`
+  függvényei 1 ulp-vel eltérnek egymástól, az MSVC-é és a glibc-é a bemenetek 0,07–6,5%-ánál (2 millió bemeneten
+  mérve). Döntés: **a mag saját függvényeket kapott**, csak `+`, `−`, `×`, `÷`, `sqrt` és pontos konverziók
+  felhasználásával, ezeket az IEEE 754 mindenhol ugyanúgy kerekíti:
+  - a `float`-osak (cos, asin, acos) a Cephes polinomjai (Stephen L. Moshier), 1,5, 2,4 és 1,3 ulp-n belül;
+  - a `pow` double-ben számol, e^(e · ln b) alakban: az ln az atanh sorával a [√½, √2) mantisszán, az e^x
+    Cody–Waite-redukcióval és Taylor-sorral. Mindenhol a helyesen kerekített float-ot adta (0,5 ulp);
+  - a `cos` double-ben (az aluláteresztő együtthatójához) 1,1 · 10⁻¹⁶-on belül.
+
+  A sorok együtthatói táblában vannak, hogy egyik tag se osszon, és a kitevőt meg a mantisszát bitművelet
+  bontja szét (`frexp`/`ldexp`/`floor` hívás nélkül). Így a fal mögötti hangok (hívásonként két `pow`) ugyanolyan
+  gyorsak maradtak, mint a könyvtárival (~154 µs, korábban ~150). A függvények hangonként és keverőhívásonként
+  egyszer futnak, nem mintánként. A kimenet ezzel egyszer, 1 ulp-nyit változott: a bench ellenőrzőösszegei
+  újak (most már minden mintát lefednek, és a bench a forrásokat is libm nélkül mozgatja).
+- **FMA-összevonás:** az `a3dsr.c` pragmával maga kapcsolja ki (Clang: `STDC FP_CONTRACT OFF`, GCC: `optimize`,
+  MSVC: `fp_contract(off)`), így más build-rendszerben is biztonságos. A CMake a teszteknek és a példáknak is
+  átadja a `-ffp-contract=off`-ot, mert az ARM64-en alapból összevonna, és a jeleneteik is legyenek mindenhol
+  ugyanazok.
+- **32 bites MSVC:** a `FLT_EVAL_METHOD` 0, mégis eltért a fejárnyék. Az x86 hívási konvenció a float visszatérési
+  értéket az x87 `ST0` regiszterében adja, és az MSVC a hívó aritmetikáját (`1.05f + 0.95f * cos_f(...)`) ott
+  végezte, 53 bites pontossággal, float-ra kerekítés nélkül (a `/fp:precise` ezt megengedi, a `/fp:strict` sem
+  segít). Ezért ott a mag float-ot vagy double-t visszaadó belső függvényei `__vectorcall`-ok (az SSE-regiszterben
+  adnak vissza); a publikus függvények vékony burkolók. Utána a mag 32 bites kódjában nincs x87-es aritmetika.
+- **A feltételek** (README, Portability): IEEE float és double a saját pontosságukon (az x87 nem), nincs
+  FMA-összevonás és `-ffast-math`, és a keverő szálán nincs FTZ/DAZ (a denormálisok nullázása).
+
+Tesztek és eszközök:
+
+- **`test_reference`**: hash-ek, amelyeknek minden platformon egyezniük kell. Benne vannak a segédfüggvények sok
+  bemeneten (pánozás, fejárnyék, ITD, mind a négy távolságmodell, aluláteresztő öt frekvencián, elzárás és levegő,
+  a visszhang hosszai), és két mindent használó jelenet minden bájtja: 32 forrás három frekvenciájú mono és egy
+  sztereó pufferrel, fejmodell, forrássugár, pitch és Doppler, fal és levegő, visszhang, hangkorlát, indítás,
+  leállítás és újraindítás, mozgó és forduló hallgató, egyenetlen hívásméretek, float és 16 bites kimenet, 48 és
+  44,1 kHz. A jeleneteket libm nélkül állítja elő: LCG és szorzással forgatott oszcillátorok. Ha a mag kimenete
+  szándékosan változik, a teszt kiírja az új hash-eket.
+- **`fuzz_wav.c`**: a WAV-betöltő ellenőrzése. libFuzzerrel (`-DA3DSR_FUZZ=ON`, Clang) fuzz-cél; enélkül teszt,
+  amely 8 érvényes WAV-ot (PCM 8/16/24/32, float, extensible) mutál rögzített sorrendben: bitbillentés,
+  szélsőértékek, véletlen 32 bites méretek, levágás, beszúrás. Minden bemenetet pontosan akkora foglalásba
+  másol, hogy a túlolvasást az ASan elkapja. Sikeres betöltésnél ellenőrzi, hogy a puffer stimmel (minden mintát
+  végigolvas, és meg is szólaltatja). 200 000 mutáció fél másodperc. Hibát nem talált (2 millió mutáció ASan alatt
+  is tiszta); az egyetlen elsőre talált „hiba” a saját mutálómban volt (0 bájtra vágás után maradékos osztás
+  nullával).
+- **`-DA3DSR_SANITIZE=ON`**: minden ASan-nel és UBSan-nel. GCC-vel minden teszt tiszta, a float → int
+  túlcsordulás-ellenőrzéssel is. Egy valódi hibát talált, a `test_head`-ben: a fejkörözés WAV-ja 6000 frame-es
+  puffert mondott egy 2048 elemű tömbre (a 2. mérföldkő óta), a keverő a tömb után olvasott. Javítva, a kattogás
+  saját pufferrel.
+- **CI** (`.github/workflows/ci.yml`, GitHub Actions):
+  - minden tesztet futtat Windowson (MSVC: x64, x86, ARM64), Linuxon (GCC és Clang x64-en, GCC x86-on SSE2-vel,
+    ARM64-en és 32 bites ARM-on QEMU-val) és macOS-en (Apple Clang, ARM64);
+  - a sanitizereket GCC-vel és Clanggel, 3 millió mutációval;
+  - egy perc libFuzzert;
+  - egy Cortex-M4F buildet (`arm-none-eabi-gcc`, `-Werror`).
+
+  Helyben ki van próbálva: Windows x64 és x86 (MSVC), Linux x64 (GCC, Clang, GCC + sanitizerek). Az ARM-os, a
+  macOS-es, a Clang-sanitizeres, a libFuzzeres és a Cortex-M buildet csak a CI futtatja.
+
+Szándékos hibák (17, a saját matematikára és a hívásaira): mindet elkapják, három kivételével. A `log` a mantissza
+felezése nélkül is 10⁻¹³-on belül marad, ez float-ban nem látszik. A `pow` az 1-es kitevő rövidítése nélkül is
+b-t ad. A könyvtári `powf` az MSVC-n ezeken a bemeneteken szintén helyesen kerekít, ezt csak más platform (a CI)
+fogja meg. A könyvtári `cosf`, `asinf` és `acosf` visszacserélését a referencia-hash elkapja.

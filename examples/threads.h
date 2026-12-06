@@ -185,6 +185,9 @@ static void pool_stop(pool *p)
 }
 
 /* Seconds on a wall clock (not the CPU time of one thread). */
+#if defined(__GNUC__)
+__attribute__((unused)) /* the tests do not time anything */
+#endif
 static double wall_seconds(void)
 {
 #ifdef _WIN32

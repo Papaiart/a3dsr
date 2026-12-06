@@ -101,7 +101,7 @@ int main(int argc, char **argv)
     }
     int frames = (int)(PASS / speed * RATE) / STEP * STEP;
 
-    a3_buffer sound = { buzz, RATE / 50, RATE };
+    a3_buffer sound = { buzz, RATE / 50, RATE, 1 };
     a3_wav wav = { 0 };
     if (argc > 2) {
         size_t size = 0;

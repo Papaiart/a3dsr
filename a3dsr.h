@@ -17,7 +17,12 @@
  * - Coordinates are right-handed, as in R3DSR: +X right, +Y up, and a listener looks down -Z unless turned.
  *
  * The output depends only on the sounds and on the frames at which parameters change, never on how the mixing
- * is split into calls: mixing 1000 frames at once gives the same bytes as mixing them 7 at a time.
+ * is split into calls: mixing 1000 frames at once gives the same bytes as mixing them 7 at a time. Nor on the
+ * platform: the mixer has its own cos, asin, acos and pow (the C libraries' differ in their last bit), so it gives
+ * the same bytes with MSVC, GCC and Clang, on x64, x86 and ARM, as long as float and double are IEEE single and
+ * double evaluated at their own precision (not the x87), multiply-adds are not contracted into FMAs (a3dsr.c turns
+ * that off itself; never build it with -ffast-math or /fp:fast), and the mixing thread does not flush denormals to
+ * zero (FTZ / DAZ).
  *
  * Head cues (a3_source.head_cues), for headphones: instead of panning, both ears get the sound at the same gain
  * and the spherical head model places it:
@@ -295,8 +300,8 @@ typedef struct {
    no reverb; no voice limit. */
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count);
 
-/* A stopped source with gain 1, pitch 1, priority 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
-   the origin of the world: a point, panned with equal power, not occluded. */
+/* A stopped source with gain 1, pitch 1, priority 1, the inverse model with reference 1, max 1000 and rolloff 1, still
+   at the origin of the world: a point, panned with equal power, not occluded. */
 void a3_source_init(a3_source *source);
 
 /* Mixes frames frames of every source into out: frames * 2 samples, interleaved left, right. The float output

@@ -26,8 +26,9 @@ static a3_context ctx, other;
 static a3_source sources[COUNT], other_sources[COUNT];
 static a3_voice voices[COUNT], other_voices[COUNT];
 static int16_t dc[4096], ramp[RAMP_FRAMES], noise[2000];
-static a3_buffer dc_buffer = { dc, 4096, RATE }, short_buffer = { dc, 100, RATE }, tiny_buffer = { dc, 50, RATE };
-static a3_buffer ramp_buffer = { ramp, RAMP_FRAMES, RATE }, noise_buffer = { noise, 2000, RATE };
+static a3_buffer dc_buffer = { dc, 4096, RATE, 1 }, short_buffer = { dc, 100, RATE, 1 };
+static a3_buffer tiny_buffer = { dc, 50, RATE, 1 };
+static a3_buffer ramp_buffer = { ramp, RAMP_FRAMES, RATE, 1 }, noise_buffer = { noise, 2000, RATE, 1 };
 static int16_t out16[8192 * 2];
 static float outf[8192 * 2];
 static uint32_t seed = 1;
@@ -516,7 +517,7 @@ static void write_limit(const char *folder)
     /* 6 s: twelve buzzes of different pitches around the listener, coming closer one after another; four are heard
        at a time, the nearest */
     static int16_t buzz[RATE / 100], wav[RATE * 6 * 2];
-    static a3_buffer buzz_buffer = { buzz, RATE / 100, RATE };
+    static a3_buffer buzz_buffer = { buzz, RATE / 100, RATE, 1 };
     for (int i = 0; i < RATE / 100; i++) buzz[i] = (int16_t)((i * 200 / (RATE / 100) - 100) * 60);
     reset(12, RATE / 200, 4);
     for (int i = 0; i < 12; i++) {

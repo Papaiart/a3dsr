@@ -1,0 +1,118 @@
+# Builds A3DSR and runs its tests on every push and pull request. test_reference checks that the mixer gives the same
+# bytes everywhere: Windows (MSVC, x64, x86 and ARM64), Linux (GCC and Clang, x64, x86 and ARM64, and 32-bit ARM
+# under QEMU) and macOS (Apple Clang, ARM64). Then the sanitizers, a minute of fuzzing the WAV loader, and a build
+# for a Cortex-M4 microcontroller.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64 (MSVC)
+            os: windows-latest
+            cmake: -A x64
+          - name: Windows x86 (MSVC)
+            os: windows-latest
+            cmake: -A Win32
+          - name: Windows ARM64 (MSVC)
+            os: windows-11-arm
+            cmake: -A ARM64
+          - name: Linux x64 (GCC)
+            os: ubuntu-latest
+            cmake: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc
+          - name: Linux x64 (Clang)
+            os: ubuntu-latest
+            cmake: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
+          - name: Linux x86 (GCC, SSE2)
+            os: ubuntu-latest
+            packages: gcc-multilib
+            cmake: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc "-DCMAKE_C_FLAGS=-m32 -msse2 -mfpmath=sse"
+          - name: Linux ARM64 (GCC)
+            os: ubuntu-24.04-arm
+            cmake: -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc
+          - name: Linux ARM32 (GCC, QEMU)
+            os: ubuntu-latest
+            packages: gcc-arm-linux-gnueabihf qemu-user
+            cmake: >-
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm
+              -DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc "-DCMAKE_C_FLAGS=-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+              -DCMAKE_EXE_LINKER_FLAGS=-static "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-arm"
+          - name: macOS ARM64 (Apple Clang)
+            os: macos-latest
+            cmake: -DCMAKE_BUILD_TYPE=Release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install packages
+        if: matrix.packages
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ${{ matrix.packages }}
+      - name: Install Ninja
+        if: ${{ !matrix.packages && startsWith(matrix.os, 'ubuntu') }}
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: cmake -S . -B build ${{ matrix.cmake }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.compiler }}, ASan + UBSan)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+          -DA3DSR_SANITIZE=ON
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+      - name: More mutations of the WAV loader
+        run: build/a3dsr_test_fuzz_wav 3000000
+
+  fuzz:
+    name: Fuzzing the WAV loader (libFuzzer, 60 s)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DA3DSR_FUZZ=ON
+          -DA3DSR_BUILD_TESTS=OFF -DA3DSR_BUILD_EXAMPLES=OFF
+      - run: cmake --build build --parallel
+      - run: mkdir -p corpus && build/a3dsr_fuzz_wav corpus -max_total_time=60 -max_len=4096
+      - name: Keep what crashed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: crash-*
+
+  microcontroller:
+    name: Cortex-M4F (arm-none-eabi-gcc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: Build the mixer and the WAV loader
+        run: |
+          for f in a3dsr a3dsr_wav; do
+            arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -std=c99 -Os \
+              -Wall -Wextra -Wpedantic -Werror -ffp-contract=off -c $f.c -o $f.o
+          done
+          arm-none-eabi-size a3dsr.o a3dsr_wav.o

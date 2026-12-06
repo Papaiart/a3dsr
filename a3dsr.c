@@ -6,6 +6,26 @@
 #include <math.h>
 #include <string.h>
 
+/* No contracted multiply-adds, whatever the build's flags: an FMA rounds a * b + c once where the C source rounds it
+   twice, so the output would depend on the compiler and the CPU. (The CMake build also passes -ffp-contract=off.)
+   Do not build this file with -ffast-math or /fp:fast either. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
+/* 32-bit x86 returns a float in the x87's ST0, and MSVC then does the caller's arithmetic on it there, at double
+   precision, not rounded to float in between: another last bit. Its __vectorcall returns floats in an SSE register
+   instead, so the mixer's own functions that return a float or a double are __vectorcall there. */
+#if defined(_MSC_VER) && defined(_M_IX86)
+#define A3_FLOATCALL __vectorcall
+#else
+#define A3_FLOATCALL
+#endif
+
 #define QUARTER_PI 0.785398163397448f
 #define S16_SCALE 32768.0f /* an int16 sample s is s / 32768: one at gain 1 comes back exactly */
 #define SQRT_HALF 0.707106781186548f
@@ -22,10 +42,165 @@ a3_vec3 a3_vec3_make(float x, float y, float z)
 }
 
 static a3_vec3 sub(a3_vec3 a, a3_vec3 b) { return a3_vec3_make(a.x - b.x, a.y - b.y, a.z - b.z); }
-static float dot(a3_vec3 a, a3_vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static float A3_FLOATCALL dot(a3_vec3 a, a3_vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static a3_vec3 cross(a3_vec3 a, a3_vec3 b)
 {
     return a3_vec3_make(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+/*
+ * The mixer's own cos, asin, acos and pow. The C libraries' (MSVC's, glibc's, Apple's, newlib's) differ from one
+ * another by an ulp on a few percent of their inputs, so with them the output would be the same bytes only with the
+ * same library. These use only +, -, *, /, sqrt and exact conversions, which IEEE 754 makes the same everywhere,
+ * so the output is the same bytes on every platform whose float and double are IEEE single and double, evaluated
+ * at their own precision (FLT_EVAL_METHOD 0: x64, SSE2, ARM, RISC-V; not the x87). They run once per voice per mix
+ * call, not per sample. The float ones are Cephes' (Stephen L. Moshier), within an ulp or two.
+ */
+#define PI_F 3.14159265358979f
+#define HALF_PI_F 1.57079632679490f
+
+/* cos x for |x| up to a few thousand (the mixer's are below 4): x less a multiple of pi/4, taken off in three parts
+   so it stays exact, then the sine or the cosine polynomial on [-pi/4, pi/4]. NaN and infinity give NaN. */
+static float A3_FLOATCALL cos_f(float x)
+{
+    if (x < 0.0f) x = -x;
+    if (!(x < 8192.0f)) return x - x;
+    int j = (int)(x * 1.27323954473516f), negative = 0; /* x / (pi/4) */
+    float y = (float)j;
+    if (j & 1) {
+        j++;
+        y += 1.0f;
+    }
+    j &= 7;
+    if (j > 3) {
+        j -= 4;
+        negative = 1;
+    }
+    if (j > 1) negative = !negative;
+    x = ((x - y * 0.78515625f) - y * 2.4187564849853515625e-4f) - y * 3.77489497744594108e-8f;
+    float z = x * x;
+    if (j == 1 || j == 2)
+        y = ((-1.9515295891e-4f * z + 8.3321608736e-3f) * z - 1.6666654611e-1f) * z * x + x;
+    else
+        y = ((2.443315711809948e-5f * z - 1.388731625493765e-3f) * z + 4.166664568298827e-2f) * z * z - 0.5f * z + 1.0f;
+    return negative ? -y : y;
+}
+
+/* asin x for |x| <= 1 (NaN gives NaN): a polynomial up to 1/2, above it asin x = pi/2 - 2 asin sqrt((1 - x) / 2) */
+static float A3_FLOATCALL asin_f(float x)
+{
+    float a = x < 0.0f ? -x : x, z, s;
+    int upper = a > 0.5f;
+    if (upper) {
+        z = 0.5f * (1.0f - a);
+        s = sqrtf(z);
+    } else {
+        s = a;
+        z = a * a;
+    }
+    z = ((((4.2163199048e-2f * z + 2.4181311049e-2f) * z + 4.5470025998e-2f) * z + 7.4953002686e-2f) * z +
+         1.6666752422e-1f) * z * s + s;
+    if (upper) z = HALF_PI_F - (z + z);
+    return x < 0.0f ? -z : z;
+}
+
+/* acos x for |x| <= 1 */
+static float A3_FLOATCALL acos_f(float x)
+{
+    if (x < -0.5f) return PI_F - 2.0f * asin_f(sqrtf(0.5f * (1.0f + x)));
+    if (x > 0.5f) return 2.0f * asin_f(sqrtf(0.5f * (1.0f - x)));
+    return HALF_PI_F - asin_f(x);
+}
+
+/* The series' coefficients, so that no term divides: 1 / (2n + 1) for ln, 1 / n! for e^x, and (-1)^n / (2n)! and
+   (-1)^n / (2n + 1)! for cos and sin. */
+static const double odd_inverse[11] = {
+    0.33333333333333331, 0.20000000000000001, 0.14285714285714285, 0.1111111111111111, 0.090909090909090912,
+    0.076923076923076927, 0.066666666666666666, 0.058823529411764705, 0.052631578947368418, 0.047619047619047616,
+    0.043478260869565216,
+};
+static const double factorial_inverse[15] = {
+    1, 1, 0.5, 0.16666666666666666, 0.041666666666666664, 0.0083333333333333332, 0.0013888888888888889,
+    0.00019841269841269841, 2.4801587301587302e-05, 2.7557319223985893e-06, 2.7557319223985888e-07,
+    2.505210838544172e-08, 2.08767569878681e-09, 1.6059043836821613e-10, 1.1470745597729725e-11,
+};
+static const double cos_series[10] = {
+    1, -0.5, 0.041666666666666664, -0.0013888888888888889, 2.4801587301587302e-05, -2.7557319223985888e-07,
+    2.08767569878681e-09, -1.1470745597729725e-11, 4.7794773323873853e-14, -1.5619206968586225e-16,
+};
+static const double sin_series[10] = {
+    1, -0.16666666666666666, 0.0083333333333333332, -0.00019841269841269841, 2.7557319223985893e-06,
+    -2.505210838544172e-08, 1.6059043836821613e-10, -7.6471637318198164e-13, 2.8114572543455206e-15,
+    -8.2206352466243295e-18,
+};
+
+/* The exponent and the mantissa of a double, as frexp and ldexp would give them but without a library call (both are
+   exact): bits 52 to 62 hold the exponent plus 1023. */
+static uint64_t double_bits(double x)
+{
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    return u;
+}
+static double bits_double(uint64_t u)
+{
+    double x;
+    memcpy(&x, &u, sizeof x);
+    return x;
+}
+
+/* ln x for a normal x > 0 (a positive float's is): x = m 2^k with m in [sqrt 1/2, sqrt 2), ln m = 2 atanh s with
+   s = (m - 1) / (m + 1), |s| <= 0.172, by its series to s^23 */
+static double A3_FLOATCALL log_d(double x)
+{
+    uint64_t u = double_bits(x);
+    int k = (int)((u >> 52) & 0x7FF) - 1023;
+    double m = bits_double((u & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull); /* x / 2^k, in [1, 2) */
+    if (m > 1.41421356237309504880) {
+        m *= 0.5;
+        k++;
+    }
+    double s = (m - 1.0) / (m + 1.0), s2 = s * s, sum = odd_inverse[10];
+    for (int n = 9; n >= 0; n--) sum = sum * s2 + odd_inverse[n];
+    return 2.0 * s * (sum * s2 + 1.0) + (double)k * 0.69314718055994530942;
+}
+
+/* e^t: t = k ln 2 + r with |r| <= ln 2 / 2 (ln 2 in two parts, so k ln 2 is exact), e^r by its series to r^14 */
+static double A3_FLOATCALL exp_d(double t)
+{
+    if (t < -120.0) return 0.0; /* below the smallest float */
+    if (t > 120.0) t = 120.0;   /* above the largest: infinity once made a float */
+    double y = t * 1.44269504088896340736 + 0.5; /* t / ln 2, rounded down below */
+    int n = (int)y;
+    if ((double)n > y) n--;
+    double k = (double)n, r = (t - k * 6.93147180369123816490e-1) - k * 1.90821492927058770002e-10;
+    double sum = factorial_inverse[14];
+    for (int i = 13; i >= 0; i--) sum = sum * r + factorial_inverse[i];
+    return sum * bits_double((uint64_t)(n + 1023) << 52); /* times 2^n, |n| <= 174: exact */
+}
+
+/* b^e as e^(e ln b) in double, so the float is the correctly rounded one but in the rarest cases. The mixer's bases
+   are positive and finite; others get what the C library's powf gives (0, infinity or NaN, the same everywhere). */
+static float A3_FLOATCALL pow_f(float b, float e)
+{
+    if (e == 0.0f || b == 1.0f) return 1.0f;
+    if (e == 1.0f) return b;
+    if (!(b > 0.0f) || !(b <= 3.402823466e38f) || !(e - e == 0.0f)) return powf(b, e);
+    return (float)exp_d((double)e * log_d((double)b));
+}
+
+/* cos w for 0 <= w <= pi, in double: w less a multiple of pi/2 (in two parts), then the series to r^18 or r^19 */
+static double A3_FLOATCALL cos_d(double w)
+{
+    int quadrant = (int)(w * 0.63661977236758134308 + 0.5); /* w / (pi/2), rounded (w >= 0) */
+    double k = (double)quadrant;
+    double r = (w - k * 1.57079632673412561417) - k * 6.07710050650619224932e-11, r2 = r * r;
+    quadrant &= 3;
+    const double *series = quadrant & 1 ? sin_series : cos_series; /* cos(r + pi/2) = -sin r */
+    double sum = series[9];
+    for (int n = 8; n >= 0; n--) sum = sum * r2 + series[n];
+    if (quadrant & 1) sum *= r;
+    return quadrant == 1 || quadrant == 2 ? -sum : sum; /* cos(r + pi) = -cos r */
 }
 
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count)
@@ -60,7 +235,7 @@ void a3_source_init(a3_source *source)
     source->priority = 1.0f;
 }
 
-float a3_distance_gain(const a3_source *source, float distance)
+static float A3_FLOATCALL distance_gain(const a3_source *source, float distance)
 {
     float ref = source->reference_distance, max = source->max_distance;
     if (source->distance_model == A3_DISTANCE_NONE || !(ref > 0.0f)) return 1.0f;
@@ -74,11 +249,13 @@ float a3_distance_gain(const a3_source *source, float distance)
         return gain > 0.0f ? gain : 0.0f;
     }
     case A3_DISTANCE_EXPONENTIAL:
-        return powf(d / ref, -source->rolloff);
+        return pow_f(d / ref, -source->rolloff);
     default: /* A3_DISTANCE_INVERSE */
         return ref / (ref + source->rolloff * (d - ref));
     }
 }
+
+float a3_distance_gain(const a3_source *source, float distance) { return distance_gain(source, distance); }
 
 /* left = cos((pan + 1) pi/4), right = sin of the same = cos((1 - pan) pi/4): written that way, a source mirrored
    to the other side gets exactly the mirrored gains. */
@@ -86,12 +263,12 @@ void a3_pan_gains(float pan, float *left, float *right)
 {
     if (pan < -1.0f) pan = -1.0f;
     if (pan > 1.0f) pan = 1.0f;
-    float l = cosf((1.0f + pan) * QUARTER_PI), r = cosf((1.0f - pan) * QUARTER_PI);
+    float l = cos_f((1.0f + pan) * QUARTER_PI), r = cos_f((1.0f - pan) * QUARTER_PI);
     *left = l > 0.0f ? l : 0.0f; /* cos of pi/2 in float is a hair below 0 */
     *right = r > 0.0f ? r : 0.0f;
 }
 
-float a3_listener_pan(const a3_listener *listener, a3_vec3 point)
+static float A3_FLOATCALL listener_pan(const a3_listener *listener, a3_vec3 point)
 {
     a3_vec3 to = sub(point, listener->position), right = cross(listener->forward, listener->up);
     float lengths = sqrtf(dot(to, to) * dot(right, right));
@@ -99,6 +276,8 @@ float a3_listener_pan(const a3_listener *listener, a3_vec3 point)
     float pan = dot(to, right) / lengths;
     return pan < -1.0f ? -1.0f : pan > 1.0f ? 1.0f : pan;
 }
+
+float a3_listener_pan(const a3_listener *listener, a3_vec3 point) { return listener_pan(listener, point); }
 
 int a3_voice_finished(const a3_context *ctx, int i)
 {
@@ -114,23 +293,27 @@ int a3_voice_state(const a3_context *ctx, int i)
     return voice->state ? A3_VOICE_VIRTUAL : A3_VOICE_PLAYING;
 }
 
-float a3_itd_frames(const a3_context *ctx, float pan)
+static float A3_FLOATCALL itd_frames(const a3_context *ctx, float pan)
 {
     float side = fabsf(pan) < 1.0f ? fabsf(pan) : 1.0f; /* sin theta */
-    float frames = ctx->listener.head_radius / ctx->speed_of_sound * (asinf(side) + side) * (float)ctx->sample_rate;
+    float frames = ctx->listener.head_radius / ctx->speed_of_sound * (asin_f(side) + side) * (float)ctx->sample_rate;
     return frames < (float)A3_MAX_DELAY_FRAMES ? frames : (float)A3_MAX_DELAY_FRAMES;
 }
 
-float a3_shadow_gain(float ear_cosine)
+float a3_itd_frames(const a3_context *ctx, float pan) { return itd_frames(ctx, pan); }
+
+static float A3_FLOATCALL shadow_gain(float ear_cosine)
 {
     if (ear_cosine < -1.0f) ear_cosine = -1.0f;
     if (ear_cosine > 1.0f) ear_cosine = 1.0f;
-    return 1.05f + 0.95f * cosf(1.2f * acosf(ear_cosine)); /* alpha_min 0.1 at theta_min 150 degrees */
+    return 1.05f + 0.95f * cos_f(1.2f * acos_f(ear_cosine)); /* alpha_min 0.1 at theta_min 150 degrees */
 }
+
+float a3_shadow_gain(float ear_cosine) { return shadow_gain(ear_cosine); }
 
 static int stereo(const a3_buffer *buffer) { return buffer->channels == 2; }
 
-static float clamp_unit(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; } /* NaN: 0 */
+static float A3_FLOATCALL clamp_unit(float x) { return x > 0.0f ? (x < 1.0f ? x : 1.0f) : 0.0f; } /* NaN: 0 */
 
 /* The listener a source is placed around: the context's, or for a relative source one at the origin looking down -Z,
    still, with the context listener's gain and head. */
@@ -145,7 +328,7 @@ static a3_listener placed_listener(const a3_context *ctx, const a3_source *sourc
     return listener;
 }
 
-static float doppler(const a3_context *ctx, const a3_listener *listener, const a3_source *source)
+static float A3_FLOATCALL doppler(const a3_context *ctx, const a3_listener *listener, const a3_source *source)
 {
     float c = ctx->speed_of_sound, f = ctx->doppler_factor;
     a3_vec3 u = sub(listener->position, source->position); /* from the source to the listener */
@@ -167,13 +350,13 @@ float a3_doppler(const a3_context *ctx, const a3_source *source)
 }
 
 /* The occlusion's share times the air's over distance (up to max_distance), at least A3_MIN_HF_GAIN. */
-static float hf_gain(const a3_context *ctx, const a3_source *source, float distance)
+static float A3_FLOATCALL hf_gain(const a3_context *ctx, const a3_source *source, float distance)
 {
     float gain = 1.0f, occlusion = clamp_unit(source->occlusion);
-    if (occlusion > 0.0f) gain *= powf(ctx->occlusion_hf, occlusion);
+    if (occlusion > 0.0f) gain *= pow_f(ctx->occlusion_hf, occlusion);
     if (ctx->air_hf_per_metre != 1.0f) {
         float d = distance < source->max_distance ? distance : source->max_distance;
-        if (d > 0.0f) gain *= powf(ctx->air_hf_per_metre, d);
+        if (d > 0.0f) gain *= pow_f(ctx->air_hf_per_metre, d);
     }
     return gain >= A3_MIN_HF_GAIN ? gain : A3_MIN_HF_GAIN; /* and NaN */
 }
@@ -190,15 +373,20 @@ float a3_source_hf_gain(const a3_context *ctx, const a3_source *source)
  * for b gives b^2 - 2 c b + 1 = 0 with c = (1 - g^2 cos w) / (1 - g^2) >= 1, so b = c - sqrt(c^2 - 1), worked out as
  * 1 / (c + sqrt(c^2 - 1)) so it keeps its precision as g nears 1. At DC the gain is 1 whatever a is.
  */
-float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain)
+static float A3_FLOATCALL lowpass_coefficient(uint32_t sample_rate, float hf_gain)
 {
     if (!(hf_gain < 1.0f)) return 1.0f;
     if (!(hf_gain >= A3_MIN_HF_GAIN)) hf_gain = A3_MIN_HF_GAIN;
     double w = sample_rate ? 2.0 * PI_D * (double)A3_HF_REFERENCE / (double)sample_rate : PI_D;
     if (w > PI_D) w = PI_D;
     double g2 = (double)hf_gain * (double)hf_gain;
-    double c = (1.0 - g2 * cos(w)) / (1.0 - g2);
+    double c = (1.0 - g2 * cos_d(w)) / (1.0 - g2);
     return (float)(1.0 - 1.0 / (c + sqrt(c * c - 1.0)));
+}
+
+float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain)
+{
+    return lowpass_coefficient(sample_rate, hf_gain);
 }
 
 /*
@@ -226,10 +414,11 @@ static size_t reverb_layout(a3_reverb *reverb, uint32_t rate, float room)
     if (rate == 0 || !(room > 0.0f) || room > 64.0f) return 0;
     size_t total = 0;
     for (int ch = 0; ch < 2; ch++) {
+        float spread = (float)(ch * STEREO_SPREAD);
         for (int j = 0; j < A3_REVERB_COMBS; j++)
-            total += reverb->comb_length[ch][j] = reverb_frames(comb_tuning[j] + ch * STEREO_SPREAD, rate, room);
+            total += reverb->comb_length[ch][j] = reverb_frames(comb_tuning[j] + spread, rate, room);
         for (int j = 0; j < A3_REVERB_ALLPASSES; j++)
-            total += reverb->allpass_length[ch][j] = reverb_frames(allpass_tuning[j] + ch * STEREO_SPREAD, rate, room);
+            total += reverb->allpass_length[ch][j] = reverb_frames(allpass_tuning[j] + spread, rate, room);
     }
     uint32_t longest = 0;
     for (int k = 0; k < A3_REVERB_TAPS; k++) {
@@ -306,7 +495,7 @@ void a3_reverb_process(a3_reverb *reverb, const float *in, float *out, int frame
     for (int ch = 0; ch < 2; ch++)
         for (int j = 0; j < A3_REVERB_COMBS; j++)
             feedback[ch][j] = reverb->comb_feedback[ch][j] = reverb->decay > 0.0f
-                ? powf(10.0f, -3.0f * (float)reverb->comb_length[ch][j] / (reverb->decay * (float)reverb->sample_rate))
+                ? pow_f(10.0f, -3.0f * (float)reverb->comb_length[ch][j] / (reverb->decay * (float)reverb->sample_rate))
                 : 0.0f;
     float damp = reverb->damping > 0.0f ? (reverb->damping < 0.95f ? reverb->damping : 0.95f) : 0.0f;
     float keep = 1.0f - damp;
@@ -407,17 +596,17 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
     const a3_listener *listener = &placed;
     a3_vec3 to = sub(source->position, listener->position);
     float distance = sqrtf(dot(to, to));
-    float gain = source->gain * listener->gain * a3_distance_gain(source, distance);
+    float gain = source->gain * listener->gain * distance_gain(source, distance);
     float occlusion = clamp_unit(source->occlusion);
-    if (occlusion > 0.0f) gain *= powf(ctx->occlusion_gain, occlusion);
-    params[A3_PARAM_LOWPASS] = a3_lowpass_coefficient(ctx->sample_rate, hf_gain(ctx, source, distance));
+    if (occlusion > 0.0f) gain *= pow_f(ctx->occlusion_gain, occlusion);
+    params[A3_PARAM_LOWPASS] = lowpass_coefficient(ctx->sample_rate, hf_gain(ctx, source, distance));
     params[A3_PARAM_SEND] = 0.0f;
     if (ctx->reverb && source->reverb_send > 0.0f) { /* not faded by occlusion: the wall is between, the room is not */
         float room = 1.0f;
         if (ctx->reverb_rolloff != 0.0f) {
             a3_source fading = *source;
             fading.rolloff *= ctx->reverb_rolloff;
-            room = a3_distance_gain(&fading, distance);
+            room = distance_gain(&fading, distance);
         }
         params[A3_PARAM_SEND] = source->gain * listener->gain * source->reverb_send * room;
     }
@@ -438,7 +627,7 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
         params[A3_PARAM_GAIN_LEFT] = params[A3_PARAM_GAIN_RIGHT] = gain;
         return;
     }
-    float pan = a3_listener_pan(listener, source->position), behind = 0.0f;
+    float pan = listener_pan(listener, source->position), behind = 0.0f;
     if (source->head_cues & A3_HEAD_SHADOW) {
         float lengths = sqrtf(dot(to, to) * dot(listener->forward, listener->forward));
         float ahead = lengths > 0.0f ? dot(to, listener->forward) / lengths : 0.0f;
@@ -457,14 +646,14 @@ static void source_params(const a3_context *ctx, const a3_source *source, float 
     }
     params[A3_PARAM_GAIN_LEFT] = params[A3_PARAM_GAIN_RIGHT] = gain * SQRT_HALF; /* as loud as panned ahead */
     if (source->head_cues & A3_HEAD_ITD) {
-        float delay = a3_itd_frames(ctx, pan);
+        float delay = itd_frames(ctx, pan);
         if (pan > 0.0f) params[A3_PARAM_DELAY_LEFT] = delay; /* on the right: the left ear hears it later */
         if (pan < 0.0f) params[A3_PARAM_DELAY_RIGHT] = delay;
     }
     if (source->head_cues & A3_HEAD_SHADOW) {
         float rear = 1.0f - A3_REAR_SHADOW * behind;
-        params[A3_PARAM_SHADOW_LEFT] = a3_shadow_gain(-pan) * rear; /* the left ear's axis is -right */
-        params[A3_PARAM_SHADOW_RIGHT] = a3_shadow_gain(pan) * rear;
+        params[A3_PARAM_SHADOW_LEFT] = shadow_gain(-pan) * rear; /* the left ear's axis is -right */
+        params[A3_PARAM_SHADOW_RIGHT] = shadow_gain(pan) * rear;
     }
 }
 
@@ -766,7 +955,7 @@ static void fill_window(float *window, const a3_source *source, const a3_voice *
 
 /* The window read at offset (32.32 frames from its first), between two frames. The fraction is taken from the
    fixed-point offset, so it does not depend on where the window starts. */
-static float read_window(const float *window, uint64_t offset)
+static float A3_FLOATCALL read_window(const float *window, uint64_t offset)
 {
     const float *at = window + (offset >> 32);
     float part = (float)((uint32_t)offset >> 8) * (1.0f / 16777216.0f);

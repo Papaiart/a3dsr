@@ -3,7 +3,16 @@
 The mixer only fills buffers: `a3_mix_float` (interleaved stereo `float`, 1.0 = full scale, not clipped) or
 `a3_mix_s16` (interleaved stereo `int16_t`, rounded and clipped). It allocates nothing, takes no locks and never
 waits, so it can be called straight from an audio callback. How many frames each call asks for does not matter:
-the output is the same bytes however the mixing is split.
+the output is the same bytes however the mixing is split, and on whatever platform (see Portability in the
+README).
+
+## In another build system
+
+Compile `a3dsr.c` (and `a3dsr_wav.c` for the loader) as C99 and link the C math library (`-lm` with GCC and
+Clang). It needs no other flags: it turns off contracted multiply-adds itself, with a pragma. Do not build it with
+`-ffast-math`, `-Ofast` or `/fp:fast`, which allow the compiler to reorder and fuse the arithmetic, and do not
+turn on flush-to-zero (FTZ / DAZ) on the thread that mixes: the output would no longer be the same bytes as
+elsewhere (it would still sound the same).
 
 The game thread writes the sources and the listener, the audio thread mixes. Either guard them with your own
 lock (outside the callback), or hand over a copy each time with the triple buffer in `a3dsr_snapshot.h`, as the
@@ -76,7 +85,11 @@ void i2s_half_done(void)     { a3_mix_s16(&ctx, dma, HALF); }
 void i2s_complete_done(void) { a3_mix_s16(&ctx, dma + HALF * 2, HALF); }
 ```
 
-The mixer needs an FPU (`float`). The context is about 20 KB (the block accumulator, the reverb bus, one worker's
+The mixer needs an FPU for `float` (a Cortex-M4F or M7, say); the few `double` operations (the
+playback step, the low-pass coefficient, and `pow` for occlusion, air and the exponential distance model, once per
+voice per mix call) run in software on a single-precision FPU. CI builds it for a Cortex-M4F with
+`arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16`. Leave the FPU's flush-to-zero
+bit (FZ in FPSCR) off, as it is after reset. The context is about 20 KB (the block accumulator, the reverb bus, one worker's
 12 KB of scratch, and the voice limit's 4 KB heap), plus 80 bytes per source and 184 per voice (on x64; a little less
 with 32-bit pointers). A reverb needs `a3_reverb_memory(rate, room)` floats
 more. For a 256-frame half, A3_BLOCK_FRAMES (256) makes each call exactly one block.

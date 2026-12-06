@@ -9,13 +9,13 @@
  * walls (each voice's occlusion changing every call, so its low-pass filter runs and ramps); with every head cue;
  * stereo buffers playing relative to the listener; panned, each voice sending to a reverb; with every head cue
  * but only the 16 nearest heard (the voice limit; the other 48 virtual, the choice changing as they move); and with
- * every head cue on 2, 4 and 8 threads (the same bytes as on one). Times are on a wall clock.
+ * every head cue on 2, 4 and 8 threads (the same bytes as on one). Times are on a wall clock. The checksum covers
+ * every sample, and the sources move without the C library's sin and cos, so it is the same on every platform.
  *
  *   a3dsr_bench
  */
 #include "a3dsr.h"
 #include "threads.h"
-#include <math.h>
 #include <stdio.h>
 
 #define RATE 48000
@@ -28,7 +28,7 @@ static a3_source sources[SOURCES];
 static a3_voice voices[SOURCES];
 static int16_t out[STEP * 2];
 
-static a3_buffer buffer = { noise, RATE, RATE }, stereo_buffer = { noise2, RATE, RATE, 2 };
+static a3_buffer buffer = { noise, RATE, RATE, 1 }, stereo_buffer = { noise2, RATE, RATE, 2 };
 static float reverb_memory[40000];
 
 static a3_context ctx;
@@ -67,16 +67,28 @@ static void run(const char *name, uint8_t cues, int doppler, int occluded, int s
         sources[i].head_cues = cues;
     }
 
-    uint32_t checksum = 0;
+    /* Source i starts at the angle i (radians) and turns 0.01 a call: the cosine and sine are turned by multiplying
+       with those of 1 and of 0.01, not taken from the C library, whose sinf and cosf differ between platforms. */
+    float cosine[SOURCES], sine[SOURCES], c = 1.0f, s = 0.0f;
+    for (int i = 0; i < SOURCES; i++) {
+        cosine[i] = c;
+        sine[i] = s;
+        float turned = c * 0.540302306f - s * 0.841470985f;
+        s = s * 0.540302306f + c * 0.841470985f;
+        c = turned;
+    }
+
+    uint32_t checksum = 2166136261u; /* FNV-1a over every sample */
     double start = wall_seconds();
     for (int done = 0; done < RATE * SECONDS; done += STEP) {
         for (int i = 0; i < SOURCES; i++) {
-            float angle = (float)done / (float)RATE + (float)i;
-            float radius = 2.0f + (float)(i % 8);
-            sources[i].position = a3_vec3_make(radius * cosf(angle), 0.0f, radius * sinf(angle));
+            float radius = 2.0f + (float)(i % 8), cos_a = cosine[i], sin_a = sine[i];
+            sources[i].position = a3_vec3_make(radius * cos_a, 0.0f, radius * sin_a);
             if (doppler) /* round the listener and in and out: a speed towards it that keeps changing */
-                sources[i].velocity = a3_vec3_make(-radius * sinf(angle), 0.0f, radius * cosf(angle) + 5.0f);
-            if (occluded) sources[i].occlusion = 0.5f + 0.5f * sinf(3.0f * angle);
+                sources[i].velocity = a3_vec3_make(-radius * sin_a, 0.0f, radius * cos_a + 5.0f);
+            if (occluded) sources[i].occlusion = 0.5f + 0.5f * (3.0f * sin_a - 4.0f * sin_a * sin_a * sin_a); /* sin 3a */
+            cosine[i] = cos_a * 0.99995000f - sin_a * 0.00999983333f;
+            sine[i] = sin_a * 0.99995000f + cos_a * 0.00999983333f;
         }
         if (thread_count > 1) {
             a3_mix_begin(&ctx, STEP);
@@ -87,7 +99,10 @@ static void run(const char *name, uint8_t cues, int doppler, int occluded, int s
         } else {
             a3_mix_s16(&ctx, out, STEP);
         }
-        checksum = checksum * 31u + (uint16_t)out[0] + (uint16_t)out[STEP * 2 - 1];
+        for (int i = 0; i < STEP * 2; i++) {
+            checksum = (checksum ^ (uint8_t)out[i]) * 16777619u;
+            checksum = (checksum ^ (uint8_t)((uint16_t)out[i] >> 8)) * 16777619u;
+        }
     }
     double seconds = wall_seconds() - start;
     if (thread_count > 1) pool_stop(&threads);

@@ -26,7 +26,7 @@ static a3_source sources[2];
 static a3_voice voices[2];
 static int16_t out16[4096 * 2];
 static int16_t nyquist[FRAMES], level[FRAMES];
-static a3_buffer nyquist_buffer = { nyquist, FRAMES, 0 }, level_buffer = { level, FRAMES, 0 };
+static a3_buffer nyquist_buffer = { nyquist, FRAMES, 0, 1 }, level_buffer = { level, FRAMES, 0, 1 };
 
 static void reset(void)
 {
@@ -339,7 +339,7 @@ static void render_pass(float *dst, int frames, const int *sizes, int size_count
         pair[i * 2] = (int16_t)(9000.0f * sinf((float)i * 0.05f));
         pair[i * 2 + 1] = (int16_t)((i * 53 % 300 - 150) * 60);
     }
-    static a3_buffer buzz_buffer = { buzz, 3000, 44100 }, pair_buffer = { pair, 2000, 48000, 2 };
+    static a3_buffer buzz_buffer = { buzz, 3000, 44100, 1 }, pair_buffer = { pair, 2000, 48000, 2 };
     for (int i = 0; i < 2; i++) a3_source_init(&sources[i]);
     a3_init(&ctx, 48000, sources, voices, 2);
     ctx.ramp_frames = 240;
@@ -384,7 +384,7 @@ static void write_occlusion(const char *folder)
 {
     static int16_t buzz[RATE / 100];
     for (int i = 0; i < RATE / 100; i++) buzz[i] = (int16_t)((i * 4 % 200 - 100) * 100); /* a 100 Hz sawtooth */
-    static a3_buffer buzz_buffer = { buzz, RATE / 100, RATE };
+    static a3_buffer buzz_buffer = { buzz, RATE / 100, RATE, 1 };
     static int16_t wav[48000 * 4 * 2];
     a3_source_init(&sources[0]);
     a3_init(&ctx, 48000, sources, voices, 1);

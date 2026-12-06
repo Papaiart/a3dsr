@@ -24,7 +24,7 @@ static a3_voice voices[1];
 static int16_t out16[4096 * 2];
 static float outf[4096 * 2];
 static int16_t ramp[FRAMES];
-static a3_buffer buffer = { ramp, FRAMES, RATE };
+static a3_buffer buffer = { ramp, FRAMES, RATE, 1 };
 
 static void reset(void)
 {
@@ -316,7 +316,7 @@ static void test_no_drift(void)
     /* 44.1 kHz at 48 kHz for a second: 48000 steps of 0.91875 land on frame 44100, off by at most half a unit of
        2^-32 per step. */
     static int16_t silence[50000];
-    a3_buffer quiet = { silence, 50000, 44100 };
+    a3_buffer quiet = { silence, 50000, 44100, 1 };
     reset();
     sources[0].buffer = &quiet;
     sources[0].play_count = 1;
@@ -331,8 +331,9 @@ static void test_no_drift(void)
 static void render_pass(float *dst, int frames, const int *sizes, int size_count, int looping)
 {
     static int16_t siren[4000];
-    for (int i = 0; i < 4000; i++) siren[i] = (int16_t)(12000.0f * sinf((float)i * 0.07f + 0.00002f * (float)i * i));
-    static a3_buffer siren_buffer = { siren, 4000, 44100 };
+    for (int i = 0; i < 4000; i++)
+        siren[i] = (int16_t)(12000.0f * sinf((float)i * 0.07f + 0.00002f * (float)i * (float)i));
+    static a3_buffer siren_buffer = { siren, 4000, 44100, 1 };
     siren_buffer.frame_count = looping ? 4000 : 3000;
     reset();
     ctx.ramp_frames = 240;
@@ -381,7 +382,7 @@ static void write_doppler(const char *folder)
     for (int i = 0; i < RATE / 100; i++) /* 400 Hz with a little 800 */
         tone[i] = (int16_t)(9000.0f * sinf(2.0f * 3.14159265f * 4.0f * (float)i / (float)(RATE / 100)) +
                             3000.0f * sinf(2.0f * 3.14159265f * 8.0f * (float)i / (float)(RATE / 100)));
-    static a3_buffer tone_buffer = { tone, RATE / 100, RATE };
+    static a3_buffer tone_buffer = { tone, RATE / 100, RATE, 1 };
     static int16_t wav[RATE * 3 * 2];
     reset();
     ctx.ramp_frames = RATE / 200;
@@ -429,7 +430,7 @@ static void test_shortcuts(void)
        ends at 0.6999999. On the general path (pitch 1.5) a DC of 0.25 shows it, and the ramp is done after 8 frames
        however many more are mixed. */
     static int16_t dc[FRAMES];
-    static a3_buffer dc_buffer = { dc, FRAMES, RATE };
+    static a3_buffer dc_buffer = { dc, FRAMES, RATE, 1 };
     for (int i = 0; i < FRAMES; i++) dc[i] = 8192;
     reset();
     ctx.ramp_frames = 8;

@@ -241,7 +241,7 @@ static a3_context ctx;
 static a3_source sources[2];
 static a3_voice voices[2];
 static int16_t sound[3000 * 2];
-static a3_buffer sound_buffer = { sound, 3000, 48000 };
+static a3_buffer sound_buffer = { sound, 3000, 48000, 1 };
 static float mixed[6000 * 2];
 static float listener_gain = 1.0f; /* the listener's gain in same_as_reference */
 
@@ -443,7 +443,7 @@ static void write_reverb(const char *folder)
         float envelope = i < 4800 ? expf(-(float)i / 1200.0f) : 0.0f;
         burst[i] = (int16_t)(envelope * (float)((int32_t)(seed >> 16) - 32768) * 0.6f);
     }
-    static a3_buffer burst_buffer = { burst, 48000, 48000 };
+    static a3_buffer burst_buffer = { burst, 48000, 48000, 1 };
     static int16_t wav[48000 * 4 * 2];
     a3_source_init(&sources[0]);
     a3_init(&ctx, 48000, sources, voices, 1);

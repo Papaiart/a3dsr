@@ -26,7 +26,7 @@ static a3_voice voices[2];
 static int16_t out16[FRAMES * 2];
 static float outf[FRAMES * 2];
 static int16_t samples[FRAMES];
-static a3_buffer buffer = { samples, FRAMES, RATE };
+static a3_buffer buffer = { samples, FRAMES, RATE, 1 };
 
 static void reset(void)
 {
@@ -335,12 +335,13 @@ static void test_splitting(void)
 /* Two seconds of a click train circling the listener at 2 m with every head cue, for headphones. */
 static void write_circle(const char *folder)
 {
-    static int16_t wav[RATE * 2 * 2];
-    memset(samples, 0, sizeof samples);
-    for (int i = 0; i < 64; i++) samples[i] = (int16_t)((i & 1 ? -1 : 1) * 20000 * (64 - i) / 64); /* a click */
+    static int16_t wav[RATE * 2 * 2], click[RATE / 8]; /* a click, then silence: 8 clicks a second */
+    static a3_buffer click_buffer = { click, RATE / 8, RATE, 1 };
+    for (int i = 0; i < 64; i++) click[i] = (int16_t)((i & 1 ? -1 : 1) * 20000 * (64 - i) / 64);
     reset();
     ctx.ramp_frames = RATE / 200;
-    a3_source *s = play(A3_HEAD_ALL, -2, 0, 0, RATE / 8, 1); /* 8 clicks a second */
+    a3_source *s = play(A3_HEAD_ALL, -2, 0, 0, FRAMES, 1);
+    s->buffer = &click_buffer;
     s->reference_distance = 2.0f;
     for (int done = 0; done < RATE * 2; done += RATE / 100) {
         float angle = 2.0f * PI * (float)done / (float)(RATE * 2);
