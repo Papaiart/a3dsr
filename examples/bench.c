@@ -7,15 +7,16 @@
  * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: panned; panned with
  * Doppler (each voice's speed changing every call, so it reads between frames and its step ramps); panned behind
  * walls (each voice's occlusion changing every call, so its low-pass filter runs and ramps); with every head cue;
- * stereo buffers playing relative to the listener; panned, each voice sending to a reverb; and with every head cue
- * but only the 16 nearest heard (the voice limit; the other 48 virtual, the choice changing as they move).
+ * stereo buffers playing relative to the listener; panned, each voice sending to a reverb; with every head cue
+ * but only the 16 nearest heard (the voice limit; the other 48 virtual, the choice changing as they move); and with
+ * every head cue on 2, 4 and 8 threads (the same bytes as on one). Times are on a wall clock.
  *
  *   a3dsr_bench
  */
 #include "a3dsr.h"
+#include "threads.h"
 #include <math.h>
 #include <stdio.h>
-#include <time.h>
 
 #define RATE 48000
 #define SOURCES 64
@@ -31,11 +32,29 @@ static a3_buffer buffer = { noise, RATE, RATE }, stereo_buffer = { noise2, RATE,
 static float reverb_memory[40000];
 
 static a3_context ctx;
+static float lanes[SOURCES * A3_LANE_FLOATS];
+static a3_worker workers[POOL_MAX_WORKERS];
+static pool threads;
+static int thread_count;
 
-static void run(const char *name, uint8_t cues, int doppler, int occluded, int stereo, int reverb, int limit)
+/* One thread's share of a block: an equal run of the voices. */
+static void block_job(void *arg, int worker)
+{
+    (void)arg;
+    int share = SOURCES / thread_count, first = worker * share;
+    a3_block_mix(&ctx, &workers[worker], first, worker == thread_count - 1 ? SOURCES - first : share);
+}
+
+static void run(const char *name, uint8_t cues, int doppler, int occluded, int stereo, int reverb, int limit,
+                int thread_total)
 {
     a3_init(&ctx, RATE, sources, voices, SOURCES);
     ctx.max_voices = limit;
+    thread_count = thread_total;
+    if (thread_count > 1) {
+        ctx.lanes = lanes;
+        if (!pool_start(&threads, thread_count, block_job, NULL)) return;
+    }
     a3_reverb room;
     if (reverb && a3_reverb_init(&room, RATE, 1.0f, reverb_memory, 40000)) ctx.reverb = &room;
     for (int i = 0; i < SOURCES; i++) {
@@ -49,7 +68,7 @@ static void run(const char *name, uint8_t cues, int doppler, int occluded, int s
     }
 
     uint32_t checksum = 0;
-    clock_t start = clock();
+    double start = wall_seconds();
     for (int done = 0; done < RATE * SECONDS; done += STEP) {
         for (int i = 0; i < SOURCES; i++) {
             float angle = (float)done / (float)RATE + (float)i;
@@ -59,10 +78,19 @@ static void run(const char *name, uint8_t cues, int doppler, int occluded, int s
                 sources[i].velocity = a3_vec3_make(-radius * sinf(angle), 0.0f, radius * cosf(angle) + 5.0f);
             if (occluded) sources[i].occlusion = 0.5f + 0.5f * sinf(3.0f * angle);
         }
-        a3_mix_s16(&ctx, out, STEP);
+        if (thread_count > 1) {
+            a3_mix_begin(&ctx, STEP);
+            while (a3_block_begin(&ctx) > 0) {
+                pool_run(&threads);
+                a3_block_end_s16(&ctx, out);
+            }
+        } else {
+            a3_mix_s16(&ctx, out, STEP);
+        }
         checksum = checksum * 31u + (uint16_t)out[0] + (uint16_t)out[STEP * 2 - 1];
     }
-    double seconds = (double)(clock() - start) / CLOCKS_PER_SEC;
+    double seconds = wall_seconds() - start;
+    if (thread_count > 1) pool_stop(&threads);
     double voice_seconds = (double)SOURCES * SECONDS;
     printf("%s: %d sources, %d s of audio: %.3f s to mix (%.1fx real time)\n", name, SOURCES, SECONDS, seconds,
            SECONDS / seconds);
@@ -79,12 +107,15 @@ int main(void)
         noise2[i * 2] = noise[i];
         noise2[i * 2 + 1] = (int16_t)(noise[i] ^ 0x5A5);
     }
-    run("panned", 0, 0, 0, 0, 0, 0);
-    run("panned with Doppler", 0, 1, 0, 0, 0, 0);
-    run("panned, occluded", 0, 0, 1, 0, 0, 0);
-    run("head cues", A3_HEAD_ALL, 0, 0, 0, 0, 0);
-    run("stereo", 0, 0, 0, 1, 0, 0);
-    run("panned, with reverb", 0, 0, 0, 0, 1, 0);
-    run("head cues, 16 heard", A3_HEAD_ALL, 0, 0, 0, 0, 16);
+    run("panned", 0, 0, 0, 0, 0, 0, 1);
+    run("panned with Doppler", 0, 1, 0, 0, 0, 0, 1);
+    run("panned, occluded", 0, 0, 1, 0, 0, 0, 1);
+    run("head cues", A3_HEAD_ALL, 0, 0, 0, 0, 0, 1);
+    run("stereo", 0, 0, 0, 1, 0, 0, 1);
+    run("panned, with reverb", 0, 0, 0, 0, 1, 0, 1);
+    run("head cues, 16 heard", A3_HEAD_ALL, 0, 0, 0, 0, 16, 1);
+    run("head cues, 2 threads", A3_HEAD_ALL, 0, 0, 0, 0, 0, 2);
+    run("head cues, 4 threads", A3_HEAD_ALL, 0, 0, 0, 0, 0, 4);
+    run("head cues, 8 threads", A3_HEAD_ALL, 0, 0, 0, 0, 0, 8);
     return 0;
 }

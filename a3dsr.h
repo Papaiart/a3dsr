@@ -77,6 +77,12 @@
  * without a place is virtual: it is not mixed, but it moves through its buffer exactly as if it were (loops, pitch,
  * Doppler and all), so it comes back where it would be, and a one-shot ends when it would have. A voice fading out
  * is mixed until it is silent and does not count against the limit.
+ *
+ * Threads: the engine has none, but the voices of a block can be mixed on several of yours at once, with the same
+ * bytes as on one (a3_mix_begin, a3_block_begin, a3_block_mix, a3_block_end_float / _s16 below). Each thread mixes a
+ * range of voices with a worker (a3_worker, its scratch) of its own; the range that starts at voice 0 mixes straight
+ * into the block, the others each voice into its own lane (ctx->lanes, the caller's), and the lanes are added in
+ * voice order at the end of the block, so every sum is made in the same order as on one thread.
  */
 
 #include <stddef.h>
@@ -97,8 +103,10 @@
 #define A3_REVERB_ALLPASSES 4   /* and its allpass filters in series after them */
 #define A3_REVERB_TAPS 6        /* the early reflections */
 #define A3_MAX_VOICE_LIMIT 1024 /* the highest voice limit; a3_context.max_voices above it means none */
-/* the context's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
+/* a worker's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
 #define A3_WINDOW_FRAMES ((A3_BLOCK_FRAMES + A3_MAX_DELAY_FRAMES) * 4 + 4)
+/* A voice's lane, for mixing on several threads: its block, interleaved left, right, then its reverb send. */
+#define A3_LANE_FLOATS (A3_BLOCK_FRAMES * 3)
 
 typedef struct { float x, y, z; } a3_vec3;
 
@@ -193,6 +201,7 @@ typedef struct {
     /* the voice limit: the importance worked out at the last mix call, and the one the last choice was made on */
     float importance, chosen_importance;
     float asked[A3_PARAM_COUNT]; /* what the source asked for at the last mix call (target is 0 when fading) */
+    uint8_t lane;        /* in this block: 1 mixed into its lane, 3 and sent to the reverb from it */
     /* the ramp: from start to target over ctx->ramp_frames frames, done frames of it so far */
     float start[A3_PARAM_COUNT], target[A3_PARAM_COUNT];
     uint32_t ramp_done;
@@ -234,6 +243,14 @@ typedef struct {
     a3_vec3 velocity;    /* metres per second, for Doppler; 0 = still */
 } a3_listener;
 
+/* Scratch for mixing the voices that read between frames: the buffer's samples around the block (a stereo buffer's
+   right channel in the second half), and where each frame plays (and the frame after the last). One for each thread
+   that mixes; the context has its own for a3_mix_float and a3_mix_s16. */
+typedef struct {
+    float window[A3_WINDOW_FRAMES * 2];
+    uint64_t positions[A3_BLOCK_FRAMES + 1];
+} a3_worker;
+
 typedef struct {
     uint32_t sample_rate;
     /* How many frames a change of gain takes to slide to its new value, so moving sources do not click
@@ -259,12 +276,12 @@ typedef struct {
     a3_source *sources;
     a3_voice *voices;
     int source_count;
+    /* For mixing on several threads: source_count lanes of A3_LANE_FLOATS floats, the caller's (NULL: one thread). */
+    float *lanes;
     float mix[A3_BLOCK_FRAMES * 2]; /* the accumulator, interleaved left, right */
-    /* scratch for the voices that read between frames: their buffer's samples around the block (a stereo
-       buffer's right channel in the second half), and where each frame plays */
-    float window[A3_WINDOW_FRAMES * 2];
-    uint64_t positions[A3_BLOCK_FRAMES + 1]; /* and where the frame after the last would play */
-    float send[A3_BLOCK_FRAMES]; /* the reverb bus, mono */
+    float send[A3_BLOCK_FRAMES];    /* the reverb bus, mono */
+    a3_worker worker;               /* the scratch of a3_mix_float and a3_mix_s16 */
+    int call_frames, call_done, block; /* the mix call in progress: its length, frames done, the block's frames */
     uint64_t frame;              /* frames mixed since a3_init: the voice limit chooses at every block's worth */
     int last_limit;              /* the limit the last choice was made with (0: none) */
     uint8_t reselect;            /* something has changed: choose again at the next mix call */
@@ -287,6 +304,27 @@ void a3_source_init(a3_source *source);
    so update the sources between calls. */
 void a3_mix_float(a3_context *ctx, float *out, int frames);
 void a3_mix_s16(a3_context *ctx, int16_t *out, int frames);
+
+/*
+ * The same, on several threads (see the top of this file), with the same bytes as a3_mix_float / a3_mix_s16:
+ *
+ *   a3_mix_begin(&ctx, frames);
+ *   while (a3_block_begin(&ctx) > 0) {
+ *       on each thread t, at the same time: a3_block_mix(&ctx, &workers[t], first[t], count[t]);
+ *       when they are all done: a3_block_end_s16(&ctx, out);
+ *   }
+ *
+ * a3_block_begin starts the next block and returns its frames (0 once the call is done). a3_block_mix mixes the
+ * voices first to first + count - 1 with a worker of its own; the ranges must not overlap, and between them cover
+ * every voice. The range that starts at 0 mixes straight into the block; the others into their voices' lanes
+ * (ctx->lanes), which a3_block_end_* adds in voice order, so the sums come out as on one thread. It then runs the
+ * reverb and writes the block to its place in out (the whole call's frames * 2 samples).
+ */
+void a3_mix_begin(a3_context *ctx, int frames);
+int a3_block_begin(a3_context *ctx);
+void a3_block_mix(a3_context *ctx, a3_worker *worker, int first, int count);
+void a3_block_end_float(a3_context *ctx, float *out);
+void a3_block_end_s16(a3_context *ctx, int16_t *out);
 
 /* 1 once source i, not looping, has played to its last frame (until it is started again); with head cues,
    A3_HEAD_TAIL_FRAMES later. */

@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1–6. mérföldkő kész** (lásd a végén).
+Állapot: az **1–7. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -174,16 +174,18 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
   egy teljes forrástömb + hallgató példányt tölt ki, egy atomi indexcserével adja át, a keverő a legfrissebbet
   veszi. A mag ehhez csak a tömbmutató cseréjét igényli (`ctx.sources`); az atomi művelet a platformpéldában
   van (C99-ben nincs `stdatomic`).
-- Több szálon keverés (később): a hangokat szálanként szétosztjuk, **mindegyik hang a saját blokkpufferébe**
-  keveredik, és egy szál adja össze őket **hang-index szerinti sorrendben** – így a lebegőpontos összeadás
-  sorrendje ugyanaz, mint egy szálon, és a kimenet bájtra azonos. A blokkpuffereket a hívó adja.
+- Több szálon keverés (7. mérföldkő): a hangokat szálanként szétosztjuk, **mindegyik hang a saját blokkpufferébe**
+  (sávjába) keveredik, és egy szál adja össze őket **hang-index szerinti sorrendben** – így a lebegőpontos
+  összeadás sorrendje ugyanaz, mint egy szálon, és a kimenet bájtra azonos. A sávokat a hívó adja, a szálakat is:
+  a mag nem indít szálat. Részletek a 7. mérföldkőnél.
 
 ## Platformkimenet a magon kívül
 
 - `examples/` alatt WAV-ba renderelő példák (1. mérföldkő: `flyby`).
 - `win32_demo/` (2. mérföldkő mellett): egy Win32 ablak, ahol egérrel mozgatható a forrás, **waveOut**
-  kimenettel (C-ből a legegyszerűbb, COM nélkül, 4 × 10 ms-os pufferrel). Utána **WASAPI** shared módban
-  (float, eseményvezérelt), mert annak kisebb a késleltetése. Mindkettő külön fájl, a mag nem tud róluk.
+  kimenettel (C-ből a legegyszerűbb, COM nélkül, 8 × 10 ms-os pufferrel). A 7. mérföldkőtől **WASAPI** shared
+  módban (float, eseményvezérelt, ~20 ms), mert annak kisebb a késleltetése; a waveOut tartalék. A mag nem tud
+  róluk.
 - A `docs/platforms.md` leírja, hogyan kell bekötni SDL-be, miniaudióba vagy egy MCU I2S DMA-jába.
 
 ## Betöltők
@@ -220,7 +222,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | **kész** |
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | **kész** |
 | 6 | Hangkorlát és prioritások, virtuális hangok | **kész** |
-| 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | |
+| 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | **kész** |
 
 ## Az 1. mérföldkő részletei
 
@@ -562,3 +564,85 @@ minden hívásban mozognak, így minden hívásban választ) ~40%-ot tesznek a 1
 Példák: a Win32 demóban L kapcsol egy 16 csiripelésből álló, körülötted sodródó tömeget: ki, mind hallható, vagy
 6-os hangkorlát. Ilyenkor a mozgatott hang 4-es prioritású, a zene hangos, így a maradék 4 helyet a 4 legközelebbi
 csiripelés kapja; a térképen a hallható világos, a virtuális sötét.
+
+## A 7. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **Minden gyorsítás bájtra azonos kimenetet ad**: a bench ellenőrzőösszegei a 6. mérföldkő óta nem változtak, és
+  a tesztek ugyanazokat az elvárt értékeket kapják. SIMD-utasítás nincs (a mag hordozható C99 maradt); a nyereség
+  abból jön, hogy az általános út kevesebbet számol, ott, ahol a végeredmény úgyis ugyanaz.
+- **Az általános út változatai** két ciklusra bomlanak: amíg valamelyik paraméter rámpázik, frame-enként számol
+  (csak azokat a paramétereket, amelyeket az adott változat használ, és csak azokat, amelyek még rámpáznak); utána
+  egy állandó paraméterű ciklus fut. A szűrők együtthatói (fejárnyék, hátsó árnyék, aluláteresztő) a cikluson kívül
+  készülnek el.
+- **Egész olvasás:** ha a hang pontosan 1-es lépéssel jár, egész frame-en áll, és a lépése nem rámpázik (vagy a
+  rámpa már véget ért), az ablakból közvetlenül olvas (`window[base + i]`), interpolálás nélkül. Ez ugyanaz, amit
+  a 0 törtrészű lineáris olvasás adna, csak nem szoroz. Ez segít a fal mögötti, a visszhangba küldő és a
+  fejmodelles hangoknak, amelyek eddig csak a szűrő vagy a küldés miatt jártak az általános úton.
+- **A léptetés (`walk`) rövidítése:** ha a lépés nem rámpázik, és a blokk nem érheti el a puffer végét (vagy a hang
+  hurkol), a pozíciók egyszerű összeadással jönnek, frame-enkénti végellenőrzés nélkül. Az ablak feltöltése
+  (`fill_window`) futamokban alakít a puffer végéig (és a hurok elejéről), nem frame-enként ellenőriz.
+- **A késleltetés lépésre váltása** (`delay_at_step`) `int64`-en át konvertál (`double` → `int64` → `uint64`): MSVC
+  x64-en a `double` → `uint64` konverzió lassú, és a késleltetés úgyis jóval kisebb 2⁶³-nál.
+- **Mért nyereség** (`bench`, 64 mozgó forrás, µs forrásonként egy másodpercnyi hangra, előtte → utána):
+  Doppler 275 → ~172, fal mögött 280 → ~150, minden fejmodell 450 → ~330, visszhangba küldve 300 → ~140,
+  fejmodell 16 hallhatóval 160 → ~110. Az egyszerű út (pánozott és sztereó, ~75) nem változott: az eddig is csak
+  másolt és szorzott.
+- **Hermite-interpoláció nincs**, a lineáris marad. A lineáris olvasás átlagos csillapítása sinc²(f / fs):
+  48 kHz-en 10 kHz-nél kb. −1,3 dB, 15 kHz-nél kb. −2,9 dB, és csak akkor, ha a hang frame-ek között olvas (pitch,
+  Doppler, más frekvenciájú puffer); a saját frekvenciáján, egész frame-en szóló hang bitre pontos. Játékhangoknál
+  ez nem hallható különbség, a 4 pontos Hermite viszont kétszer annyi olvasást és szorzást kérne minden ilyen
+  frame-re. Ha egyszer kell, külön változatként jöhet.
+
+Több szálon keverés:
+
+- **A mag nem indít szálat**, és nem zár: a hívó szálai keverik egy blokk hangjait, egymás mellett. A blokk-API:
+  `a3_mix_begin(ctx, frames)`, majd amíg `a3_block_begin(ctx)` > 0: minden szál `a3_block_mix(ctx, worker, first,
+  count)` a saját hangtartományára, és ha mind kész, egy szál `a3_block_end_float` / `_s16`. Az `a3_mix_float` /
+  `_s16` maga is így megy, egy tartománnyal.
+- **Szálanként egy `a3_worker`** (az ablak és a pozíciók, kb. 12 KB): ez eddig a kontextusban volt, most a
+  kontextusnak is van egy, az egyszálú keveréshez.
+- **A 0-tól induló tartomány közvetlenül a blokkba keveredik**, a többi minden hangja a saját sávjába
+  (`ctx->lanes`, hangonként `A3_LANE_FLOATS` float: sztereó keverés és küldés, a hívó memóriája). A blokk végén a
+  sávok hang-index szerinti sorrendben adódnak a blokkhoz. Egy hang egy frame-en csatornánként egyetlen tagot ad a
+  keveréshez, így a sávban 0 + tag = tag, és a blokkhoz ugyanabban a sorrendben adódik, mint egy szálon. (A
+  blokk soha nem −0, mert +0-ról indul, így egy +0-s sáv hozzáadása sem változtat semmin.) A hangkorlát választása
+  és a visszhang a blokk elején, illetve végén, egy szálon fut.
+- **Sávok nélkül** a tartományokat egy szálon, sorrendben kell keverni (ez is bájtra azonos); fordított sorrendben
+  már nem az.
+- **Skálázódás** (64 hang minden fejmodellel, a `bench` falióra-ideje, egy szálhoz képest): 2 szál ×1,4, 4 szál
+  ×1,9, 8 szál ×2,2. A korlát az, hogy egy blokk (legfeljebb 256 frame) egy szálon is csak ~80 µs munka: minden
+  blokkban össze kell hangolni a szálakat, a sávok összeadása (8 szálon ~12 µs blokkonként) egy szálon fut, és a
+  sávok magok között vándorolnak. A szálaknak ébren kell lenniük: ha minden blokknál alvásból kell felkelteni őket,
+  az annyiba kerül, amennyit nyernek. Ezért a példa szálkészlete (`examples/threads.h`, Win32 feltételváltozóval és
+  POSIX pthreads-szel) alvás előtt pörög egy kicsit. A szálak tehát sok drága hangnál érik meg (fejmodell, Doppler,
+  szűrők), néhány egyszerű hangot jobb egy szálon keverni.
+
+Hangkimenet:
+
+- **WASAPI a Win32 demóban**: shared mód, eseményvezérelt, 48 kHz sztereó float (`AUTOCONVERTPCM`, a Windows
+  alakítja az eszköz formátumára), 20 ms puffer (a gyakorlatban ~22 ms). Minden eseménynél annyi frame-et kever
+  közvetlenül az eszköz pufferébe, amennyi hely van; a változó méret nem számít, mert a kimenet darabolásfüggetlen.
+  Ha a WASAPI nem indul, vagy `-waveout` kéri, a waveOut megy (80 ms). A szöveges sor és az önteszt jelentése
+  megmondja, melyik szól, és mennyit pufferel.
+- **`docs/platforms.md`**: bekötés SDL 2-be, miniaudióba, WASAPI-ba, waveOut-ba és egy MCU I2S DMA-jába (két
+  félpuffer, a kontextus mérete), és a több szálon keverés.
+
+Tesztek (`test_threads`, 25 ellenőrzés): a blokkok a 256-os rácshoz igazodnak (a 100. frame-től 156, 256, 188); a
+sáv tartalma pontosan a hang (0,25 · 0,25) és a küldése; egy mozgó, újrainduló, fejmodelles, szűrős, visszhangos,
+hangkorlátos 40 forrásos jelenet bájtra ugyanaz 1, 2, 3, 5 és 8 tartományra osztva (üres, túlnyúló és fordított
+sorrendű tartományokkal), 16 bites kimenettel, sávok nélkül sorrendben, és valódi szálakon (2, 5, 8). A
+`test_resample` két új esete a rövidítéseket őrzi: az 1-re rámpázó lépés frame-jei még interpolálva (20, 21,875,
+23,625, …), és az erősítés rámpájának utolsó frame-je (0,15 → 0,7 float-ban 0,6999999-re ér, utána a cél).
+
+Szándékos hibák (66: a 6. mérföldkő 39 hibája az új kódhoz igazítva és 27 új): mindet elkapják, kettő kivételével,
+amelyek egyenértékűek, ugyanazok, mint a 6. mérföldkőben (a virtuális hangok keverése 0 erősítéssel, a prioritás
+beállítása az `a3_source_init`-ben). Az újak a blokk-API-t (a rácshoz igazítás, a sávok törlése, sorrendje,
+küldése, a tartományok határai, a kimenet helye a hívásban) és a rövidítéseket őrzik (az egész olvasás mono, sztereó
+és késleltetett küldés esetén, az álló paraméterek a célból, a léptetés rövidítése a puffer végénél és a rámpa
+alatt, a futamos ablaktöltés). Három elsőre túlélt; ezekre került a `test_resample` két új esete: az egész olvasás,
+amíg a lépés még rámpázik, a rámpa egy frame-mel rövidebb vége, és a léptetés rövidítése, amely túlszalad a
+rámpán.
+
+Mérés: a README teljesítményoldala az új számokkal és a szálak skálázódásával.

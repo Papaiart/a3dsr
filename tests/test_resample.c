@@ -399,6 +399,55 @@ static void write_doppler(const char *folder)
     CHECK(write_wav(folder, "doppler.wav", wav, 2, RATE, RATE * 3), "writes doppler.wav");
 }
 
+/* The general path's shortcuts must give what reading frame by frame gives. */
+static void test_shortcuts(void)
+{
+    /* The step ramping down to exactly 1 from a whole frame: the frames on the way are still read between frames.
+       At pitch 2 for 10 frames it is at 20; then pitch 1 over 8 frames, with a send on (so it takes the general
+       path): steps 2 - k / 8, so frames at 20, 21.875, 23.625, 25.25, 26.75, 28.125, 29.375, 30.5, 31.5, 32.5, ...
+       The reverb's first reflection is far later, so the output is the voice alone: 100 p / 32768. */
+    static float memory[200000];
+    static a3_reverb room;
+    static const double at[12] = { 20, 21.875, 23.625, 25.25, 26.75, 28.125, 29.375, 30.5, 31.5, 32.5, 33.5, 34.5 };
+    reset();
+    ctx.ramp_frames = 8;
+    play_right(2.0f, 0);
+    a3_mix_float(&ctx, outf, 10);
+    CHECK(a3_reverb_memory(RATE, 1.0f) <= 200000 && a3_reverb_init(&room, RATE, 1.0f, memory, 200000), "a reverb");
+    ctx.reverb = &room;
+    sources[0].reverb_send = 0.5f;
+    sources[0].pitch = 1.0f;
+    a3_mix_float(&ctx, outf, 12);
+    int bad = -1;
+    for (int i = 0; i < 12 && bad < 0; i++)
+        if (outf[i * 2 + 1] != (float)(100.0 * at[i] / 32768.0)) bad = i;
+    CHECK(bad < 0, "the step ramping down to 1 is read between frames until it is 1 (frame %d: %.4f, expected %.4f)",
+          bad, bad >= 0 ? outf[bad * 2 + 1] * 32768.0f / 100.0f : 0.0f, bad >= 0 ? at[bad] : 0.0);
+    ctx.reverb = NULL;
+
+    /* A gain ramp's last frame is start + (target - start) * 1, which in float is not always the target: 0.15 to 0.7
+       ends at 0.6999999. On the general path (pitch 1.5) a DC of 0.25 shows it, and the ramp is done after 8 frames
+       however many more are mixed. */
+    static int16_t dc[FRAMES];
+    static a3_buffer dc_buffer = { dc, FRAMES, RATE };
+    for (int i = 0; i < FRAMES; i++) dc[i] = 8192;
+    reset();
+    ctx.ramp_frames = 8;
+    a3_source *s = play_right(1.5f, 1);
+    s->buffer = &dc_buffer;
+    s->gain = 0.15f;
+    a3_mix_float(&ctx, outf, 4);
+    s->gain = 0.7f;
+    a3_mix_float(&ctx, outf, 20);
+    volatile float start = 0.15f, target = 0.7f, t = 8.0f * (1.0f / 8.0f);
+    float last = start + (target - start) * t;
+    CHECK(last != target, "0.15 + (0.7 - 0.15) is not 0.7 in float (%.9g)", last);
+    CHECK(outf[7 * 2 + 1] == 0.25f * last && outf[8 * 2 + 1] == 0.25f * target,
+          "the ramp's last frame (%.9g, expected %.9g), then the target (%.9g)", outf[7 * 2 + 1], 0.25f * last,
+          outf[8 * 2 + 1]);
+    CHECK(voices[0].ramp_done == 8, "the ramp is done at 8 frames, not more (%u)", voices[0].ramp_done);
+}
+
 int main(int argc, char **argv)
 {
     test_doppler();
@@ -410,6 +459,7 @@ int main(int argc, char **argv)
     test_itd_at_speed();
     test_itd_while_ramping();
     test_no_drift();
+    test_shortcuts();
     test_splitting();
     write_doppler(argc > 1 ? argv[1] : ".");
     return finish("test_resample");

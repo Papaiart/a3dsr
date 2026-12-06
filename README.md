@@ -7,7 +7,7 @@ A3DSR mixes sound sources placed in 3D into a stereo buffer that you own and han
 however it wants it. The mixer allocates nothing, does no I/O, takes no locks and needs only the C standard
 library, so it can run straight from an audio callback, on a PC, in a browser or on a microcontroller with an FPU.
 
-Status: version 0.6, the sixth milestone of [the plan](docs/plan.md) (in Hungarian).
+Status: version 0.7, the seventh milestone of [the plan](docs/plan.md) (in Hungarian).
 
 ## Features
 
@@ -40,16 +40,20 @@ Status: version 0.6, the sixth milestone of [the plan](docs/plan.md) (in Hungari
 - Looping, one-shot and restartable sources, driven by a play counter the game owns
 - Byte-identical output however the mixing is split into calls: mixing 1000 frames at once gives the same bytes
   as mixing them 7 at a time
+- Mixing on several threads with the same bytes as on one: the engine starts no threads, but your threads can
+  each mix a share of the voices of a block, with a small scratch (`a3_worker`) of their own
 - An optional WAV loader: PCM 8/16/24/32-bit and float, mono or stereo (optionally mixed down), extensible
   headers, endian- and alignment-safe, never reads outside its buffer, ready to play as a buffer; and a WAV header
   writer
 - A lock-free triple buffer (`a3dsr_snapshot.h`, header-only) to hand the sources and the listener from the game
   thread to the audio thread with one atomic exchange
-- A Win32 demo with live output through waveOut: drag a sound around your head, switch the head cues and the
-  Doppler shift, put a wall in the way, play music that stays with you, switch on a large room, and hear a crowd
-  through a voice limit
+- A Win32 demo with live output through WASAPI (about 20 ms of buffer) or waveOut: drag a sound around your head,
+  switch the head cues and the Doppler shift, put a wall in the way, play music that stays with you, switch on a
+  large room, and hear a crowd through a voice limit
+- How to connect it to SDL, miniaudio, WASAPI, waveOut or a microcontroller's I2S DMA:
+  [docs/platforms.md](docs/platforms.md)
 
-Coming next (see [docs/plan.md](docs/plan.md)): tuning, WASAPI output, and mixing on several threads.
+All seven milestones of [the plan](docs/plan.md) are done.
 
 ## Getting started
 
@@ -70,8 +74,10 @@ The Windows demo is a separate project that uses the engine from the outside:
 ```bash
 cmake -S win32_demo -B win32_demo/build
 cmake --build win32_demo/build --config Release
-win32_demo/build/Release/a3dsr_win32_demo.exe [sound.wav]
+win32_demo/build/Release/a3dsr_win32_demo.exe [-waveout] [sound.wav]
 ```
+
+For other outputs (SDL, miniaudio, a microcontroller) see [docs/platforms.md](docs/platforms.md).
 
 ```c
 #include "a3dsr.h"
@@ -111,9 +117,9 @@ a3_mix_s16(&ctx, out, frames);                  /* out: frames * 2 samples, left
 ```
 
 A **source** is what the game says (sound, position, velocity, gain, pitch, occlusion, reverb send, priority,
-distance model, looping, play counter). A **voice** is what the mixer remembers (where it is playing, its ramps). The game writes only sources
-and the listener, the mixer writes only voices. To mix on another thread, keep three copies of the sources and the
-listener and hand them over with `a3dsr_snapshot.h`:
+distance model, looping, play counter). A **voice** is what the mixer remembers (where it is playing, its ramps).
+The game writes only sources and the listener, the mixer writes only voices. To mix on another thread, keep three
+copies of the sources and the listener and hand them over with `a3dsr_snapshot.h`:
 
 ```c
 #include "a3dsr_snapshot.h"
@@ -133,26 +139,44 @@ a3_mix_s16(&ctx, out, frames);
 ## Performance
 
 64 looping sources moving every 10 ms (so every voice is ramping all the time), 48 kHz, 16-bit output, measured
-with `a3dsr_bench` on one core of a desktop CPU (MSVC, Release):
+with `a3dsr_bench` on a desktop CPU (MSVC, Release, wall clock):
 
-| Voices | Per voice per second of audio | Voices in 1% of a core |
-|---|---|---|
-| panned, at the buffer's own rate | about 76 µs | about 130 |
-| panned, with Doppler (reading between frames, the step ramping) | about 275 µs | about 36 |
-| panned, behind walls that keep moving (the low-pass filter running and ramping) | about 280 µs | about 36 |
-| with every head cue | about 450 µs | about 22 |
-| stereo, relative, still (not ramping) | about 72 µs | about 140 |
-| panned, each sending to the reverb (the reverb's share included) | about 300 µs | about 33 |
-| with every head cue, the 16 nearest heard (the voice limit), per source | about 160 µs | about 62 |
+| Voices | Per voice per second of audio | Voices in 1% of a core | Before tuning (0.6) |
+|---|---|---|---|
+| panned, at the buffer's own rate | about 78 µs | about 130 | about 76 µs |
+| panned, with Doppler (reading between frames, the step ramping) | about 172 µs | about 58 | about 275 µs |
+| panned, behind walls that keep moving (the low-pass filter running and ramping) | about 150 µs | about 67 | about 280 µs |
+| with every head cue | about 330 µs | about 30 | about 450 µs |
+| stereo, relative, still (not ramping) | about 75 µs | about 130 | about 72 µs |
+| panned, each sending to the reverb (the reverb's share included) | about 140 µs | about 70 | about 300 µs |
+| with every head cue, the 16 nearest heard (the voice limit), per source | about 110 µs | about 90 | about 160 µs |
 
 The reverb itself runs once per block whatever the number of voices: about 1.2 ms per second of audio, 0.12% of a
 core. A voice at its buffer's own rate, at a whole frame, without head cues, with nothing in the way and sending
-nothing to the reverb, takes the plain path that copies samples; any other voice works out each frame's position,
-gathers the frames it reads into a window, interpolates and filters. Neither path is tuned yet (milestone 7).
+nothing to the reverb, takes the plain path that copies samples. Any other voice takes the general path: it works
+out each frame's position, gathers the frames it reads into a window, interpolates and filters. The general path
+computes only the parameters its variant needs, each frame by frame only while it ramps; at a step of exactly 1
+from a whole frame it reads the window without interpolating. Every one of these shortcuts gives the same bytes as the long way round:
+the benchmark's checksums have not changed since 0.6. There is no SIMD: the core stays portable C99.
 
 With a voice limit of 16 the 64 sources cost about a third of what they cost all heard: the 48 virtual voices, the
-fades and the choice (made at every call, as the sources keep moving) add about 40% to what the 16 heard cost. A
-virtual voice whose step is not ramping moves a whole block at once.
+fades and the choice (made at every call, as the sources keep moving) add to what the 16 heard cost. A virtual
+voice whose step is not ramping moves a whole block at once.
+
+**On several threads** (the 64 sources with every head cue, wall clock, the same bytes as on one thread):
+
+| Threads | Per voice per second of audio | Faster than one thread |
+|---|---|---|
+| 1 | about 330 µs | |
+| 2 | about 230 µs | 1.4× |
+| 4 | about 170 µs | 1.9× |
+| 8 | about 150 µs | 2.2× |
+
+A block (at most 256 frames) is only about 80 µs of work on one thread here, so the threads meet at every block, the
+lanes are added on one thread at its end, and they travel between cores: that is what keeps 8 threads from being 8
+times faster. The threads must also be awake: waking them from sleep at every block costs about as much as they
+save, so the pool in `examples/threads.h` spins a little before it sleeps. Threads pay off with many expensive
+voices (head cues, Doppler, filters); a few plain voices are better mixed on one thread.
 
 ## Files
 
@@ -163,8 +187,10 @@ virtual voice whose step is not ramping moves a whole block at once.
 | `a3dsr_wav.h`, `a3dsr_wav.c` | the WAV loader (allocates through `A3DSR_REALLOC` / `A3DSR_FREE`) and header writer |
 | `examples/flyby.c` | a source flying past (at any speed, with the Doppler shift, behind a wall, in a hall), rendered to a WAV file |
 | `examples/bench.c` | the benchmark above |
-| `win32_demo/` | the Windows demo, live through waveOut (a separate CMake project) |
+| `examples/threads.h` | a small thread pool (Win32 or POSIX threads) that mixes the voices on several threads, for the benchmark and the tests |
+| `win32_demo/` | the Windows demo, live through WASAPI or waveOut (a separate CMake project) |
 | `tests/` | the tests, with expected values worked out by hand; `ctest` writes WAV files to `build/test_output` |
+| `docs/platforms.md` | connecting the mixer to SDL, miniaudio, WASAPI, waveOut or a microcontroller, and mixing on several threads |
 | `docs/plan.md` | the design and the milestones (Hungarian) |
 
 ## License

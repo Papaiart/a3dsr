@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(A3DSR
-    VERSION 0.6.0
+    VERSION 0.7.0
     DESCRIPTION "A3DSR - a portable C99 software 3D audio mixer with a WAV loader"
     LANGUAGES C
 )
@@ -11,6 +11,16 @@ project(A3DSR
 
 option(A3DSR_BUILD_TESTS "Build the test programs and register them with CTest" ${PROJECT_IS_TOP_LEVEL})
 option(A3DSR_BUILD_EXAMPLES "Build the examples: a flyby rendered to a WAV file and a benchmark" ${PROJECT_IS_TOP_LEVEL})
+
+# The benchmark and the threads test mix on several threads (the engine itself has none).
+if(NOT WIN32 AND (A3DSR_BUILD_TESTS OR A3DSR_BUILD_EXAMPLES))
+    find_package(Threads REQUIRED)
+endif()
+function(a3dsr_threads target)
+    if(NOT WIN32)
+        target_link_libraries(${target} PRIVATE Threads::Threads)
+    endif()
+endfunction()
 
 function(a3dsr_warnings target)
     if(MSVC)
@@ -45,16 +55,18 @@ if(A3DSR_BUILD_EXAMPLES)
     add_executable(a3dsr_bench examples/bench.c)
     target_link_libraries(a3dsr_bench PRIVATE a3dsr)
     a3dsr_warnings(a3dsr_bench)
+    a3dsr_threads(a3dsr_bench)
 endif()
 
 if(A3DSR_BUILD_TESTS)
     enable_testing()
     set(A3DSR_TEST_OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/test_output)
     file(MAKE_DIRECTORY ${A3DSR_TEST_OUTPUT})
-    foreach(name distance pan mix head resample filter stereo reverb limit snapshot wav)
+    foreach(name distance pan mix head resample filter stereo reverb limit threads snapshot wav)
         add_executable(a3dsr_test_${name} tests/test_${name}.c)
         target_link_libraries(a3dsr_test_${name} PRIVATE a3dsr_wav)
         a3dsr_warnings(a3dsr_test_${name})
         add_test(NAME a3dsr_${name} COMMAND a3dsr_test_${name} ${A3DSR_TEST_OUTPUT})
     endforeach()
+    a3dsr_threads(a3dsr_test_threads)
 endif()

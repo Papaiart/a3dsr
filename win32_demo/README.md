@@ -1,12 +1,13 @@
 # A3DSR Windows demo
 
-A sound you move around your head with the mouse, played live through waveOut. It is a separate project: it uses
-the engine only through its public headers and links `a3dsr::wav`, the way an application would.
+A sound you move around your head with the mouse, played live through WASAPI (shared mode, 32-bit float, about
+20 ms of buffer), or through waveOut (80 ms) if WASAPI cannot start or `-waveout` asks for it. It is a separate
+project: it uses the engine only through its public headers and links `a3dsr::wav`, the way an application would.
 
 ```bash
 cmake -S win32_demo -B win32_demo/build
 cmake --build win32_demo/build --config Release
-win32_demo/build/Release/a3dsr_win32_demo.exe [sound.wav]
+win32_demo/build/Release/a3dsr_win32_demo.exe [-waveout] [sound.wav]
 ```
 
 The window is a map seen from above: you are in the middle, looking up the screen; the rings are 1, 2, 4 and 8 m.
@@ -34,10 +35,16 @@ the gain and of the high frequencies; the bars at the bottom are the output leve
 quickly is heard too.
 
 Threads: the window writes its controls into a triple buffer (`a3dsr_snapshot.h`) and publishes them with one
-atomic exchange; the
-audio thread, woken by waveOut when a 10 ms buffer is done, takes the newest controls, sets the source and mixes
-the next buffer. Eight buffers are queued (80 ms), which waveOut needs.
+atomic exchange. The audio thread takes the newest controls each time the device wants more, sets the sources and
+mixes:
+- **WASAPI:** the thread opens the default output for 48 kHz stereo float (Windows converts to the device's
+  format) with a 20 ms buffer. Each time the device signals that it has room (about every 10 ms), the thread mixes
+  straight into the device's buffer as many frames as there is room for.
+- **waveOut:** eight 16-bit buffers of 10 ms are queued, and each one is refilled as it comes back.
 
-`a3dsr_win32_demo -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window (the sound
-orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music, the reverb and the crowd limited), writes how many buffers it played, their peaks and the range of
-the Doppler pitch, and draws what the window would show.
+The engine gives the same output however the frames are split, so the varying sizes do not matter. The text line
+"output" says which one is playing and how much it buffers.
+
+`a3dsr_win32_demo [-waveout] -selftest report.txt [picture.bmp]` plays 1.5 seconds quietly without a window (the sound
+orbiting fast, with every head cue and Doppler, behind half a wall for the second half, with the music, the reverb and the crowd limited), writes which output it used, how much it played, the peaks and the range of
+the Doppler pitch, how many chirps were heard, and draws what the window would show.

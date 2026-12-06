@@ -718,27 +718,49 @@ static void mix_panned(const a3_context *ctx, const a3_source *source, a3_voice 
     voice->position = cursor << 32;
 }
 
-/* Fills ctx->window with `frames` of the buffer's frames from frame `first` on: silence before the first frame
+/* Fills a window with `frames` of the buffer's frames from frame `first` on: silence before the first frame
    (unless a loop has gone round) and after the last (unless it loops). A stereo buffer's right channel goes to the
    second half of the window. */
-static void fill_window(a3_context *ctx, const a3_source *source, const a3_voice *voice, int64_t first, int frames)
+static void fill_window(float *window, const a3_source *source, const a3_voice *voice, int64_t first, int frames)
 {
     const a3_buffer *buffer = source->buffer;
     int64_t count = buffer->frame_count, at = first;
     if (source->looping && (at >= count || (at < 0 && voice->wrapped))) at = (at % count + count) % count;
     if (stereo(buffer)) {
-        float *right = ctx->window + A3_WINDOW_FRAMES;
-        for (int i = 0; i < frames; i++) {
-            int inside = at >= 0 && at < count;
-            ctx->window[i] = inside ? (float)buffer->samples[at * 2] * (1.0f / S16_SCALE) : 0.0f;
-            right[i] = inside ? (float)buffer->samples[at * 2 + 1] * (1.0f / S16_SCALE) : 0.0f;
-            if (++at == count && source->looping) at = 0;
+        float *right = window + A3_WINDOW_FRAMES;
+        for (int i = 0; i < frames;) {
+            if (at < 0 || at >= count) {
+                window[i] = right[i] = 0.0f;
+                i++;
+                if (++at == count && source->looping) at = 0;
+                continue;
+            }
+            int run = frames - i;
+            if (run > count - at) run = (int)(count - at);
+            const int16_t *samples = buffer->samples + at * 2;
+            for (int j = 0; j < run; j++) {
+                window[i + j] = (float)samples[j * 2] * (1.0f / S16_SCALE);
+                right[i + j] = (float)samples[j * 2 + 1] * (1.0f / S16_SCALE);
+            }
+            i += run;
+            at += run;
+            if (at == count && source->looping) at = 0;
         }
         return;
     }
-    for (int i = 0; i < frames; i++) {
-        ctx->window[i] = at >= 0 && at < count ? (float)buffer->samples[at] * (1.0f / S16_SCALE) : 0.0f;
-        if (++at == count && source->looping) at = 0;
+    for (int i = 0; i < frames;) {
+        if (at < 0 || at >= count) { /* silence before the first frame, or after the last */
+            window[i++] = 0.0f;
+            if (++at == count && source->looping) at = 0;
+            continue;
+        }
+        int run = frames - i; /* the frames up to the buffer's end, converted in one go */
+        if (run > count - at) run = (int)(count - at);
+        const int16_t *samples = buffer->samples + at;
+        for (int j = 0; j < run; j++) window[i + j] = (float)samples[j] * (1.0f / S16_SCALE);
+        i += run;
+        at += run;
+        if (at == count && source->looping) at = 0;
     }
 }
 
@@ -756,24 +778,71 @@ static uint64_t delay_at_step(float frames, uint64_t step)
 {
     if (!(frames > 0.0f)) return 0;
     if (frames > (float)A3_MAX_DELAY_FRAMES) frames = (float)A3_MAX_DELAY_FRAMES;
-    return (uint64_t)((double)frames * (double)step);
+    return (uint64_t)(int64_t)((double)frames * (double)step); /* below 2^41: as an int64, which converts faster */
 }
 
+/* One frame i of a general voice, inside GENERAL_VARIANT: reads the window (each ear at its delay with ITD), sends,
+   filters and mixes, with the frame's parameters in the variables the loop around it sets. */
+#define GENERAL_FRAME(ITD, SHADOW, LOWPASS, STEREO, SEND)                                                            \
+    {                                                                                                                \
+        uint64_t at = (uint64_t)((int64_t)positions[i] - origin);                                                    \
+        float left, right, dry = 0.0f;                                                                               \
+        if (ITD) {                                                                                                   \
+            left = read_window(window, at - delay_left);                                                             \
+            right = read_window(window, at - delay_right);                                                           \
+            if (SEND) dry = whole ? window[base + i] : read_window(window, at);                                      \
+        } else if (STEREO) {                                                                                         \
+            left = whole ? window[base + i] : read_window(window, at);                                               \
+            right = whole ? window_right[base + i] : read_window(window_right, at);                                  \
+            dry = 0.5f * (left + right);                                                                             \
+        } else {                                                                                                     \
+            dry = left = right = whole ? window[base + i] : read_window(window, at);                                 \
+        }                                                                                                            \
+        if (SEND) send[i] += dry * send_gain;                                                                        \
+        (void)dry;                                                                                                   \
+        if (SHADOW) {                                                                                                \
+            float y_left = shelf_left * left + tilt_left * in_left - a1 * out_left;                                  \
+            float y_right = shelf_right * right + tilt_right * in_right - a1 * out_right;                            \
+            in_left = left;                                                                                          \
+            in_right = right;                                                                                        \
+            left = out_left = y_left;                                                                                \
+            right = out_right = y_right;                                                                             \
+        }                                                                                                            \
+        if (LOWPASS) { /* y = a x + (1 - a) y1: exactly x when a is 1 */                                             \
+            if (prime) { /* switching on: from this frame, as if it had been running open */                         \
+                low_left = left;                                                                                     \
+                low_right = right;                                                                                   \
+                prime = 0;                                                                                           \
+            }                                                                                                        \
+            if (separate) {                                                                                          \
+                left = low_left = a * left + rest * low_left;                                                        \
+                right = low_right = a * right + rest * low_right;                                                    \
+            } else {                                                                                                 \
+                left = right = low_left = low_right = a * left + rest * low_left;                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+        mix[i * 2] += left * gain_left;                                                                              \
+        mix[i * 2 + 1] += right * gain_right;                                                                        \
+    }
+
 /*
- * The voices that read between frames: a step other than 1, head cues, or the low-pass filter. One variant per set
- * of them: ITD reads each ear at its own delay (times the step, in buffer frames), SHADOW runs each ear through its
- * head shadow filter, LOWPASS through the low-pass filter (just one for a mono voice without head cues, whose ears
- * hear the same), STEREO reads the two channels of a stereo buffer, one for each ear, and SEND adds the sound as it
- * is read (not delayed, not filtered; a stereo buffer's two channels averaged) to the reverb bus. The head shadow
- * filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a, through the bilinear
+ * The voices that read between frames: a step other than 1, head cues, the low-pass filter or the send. One variant
+ * per set of them: ITD reads each ear at its own delay (times the step, in buffer frames), SHADOW runs each ear
+ * through its head shadow filter, LOWPASS through the low-pass filter (just one for a mono voice without head cues,
+ * whose ears hear the same), STEREO reads the two channels of a stereo buffer, one for each ear, and SEND adds the
+ * sound as it is read (not delayed, not filtered; a stereo buffer's two channels averaged) to the reverb bus. The
+ * head shadow filter is Brown and Duda's (1 + alpha s / 2w) / (1 + s / 2w), w = c / a, through the bilinear
  * transform: y = b0 x + b1 x1 - a1 y1 with g = rate a / c, b0 = (1 + alpha g) / (1 + g), b1 = (1 - alpha g) /
  * (1 + g), a1 = (1 - g) / (1 + g). Its gain is 1 at DC and alpha at Nyquist; b0 and b1 are linear in alpha, so
- * alpha ramps like the gains. Frame i plays at ctx->positions[i]; origin is where ctx->window starts, 32.32.
+ * alpha ramps like the gains. Frame i plays at the worker's positions[i]; origin is where its window starts, 32.32;
+ * whole: every frame is at a whole buffer frame, one after another, so the window is read without interpolating
+ * (which would give the same). The frames still ramping work out the parameters they use; the rest use the targets,
+ * worked out once.
  */
 #define GENERAL_VARIANT(name, ITD, SHADOW, LOWPASS, STEREO, SEND)                                                    \
-    static void name(a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin)                     \
+    static void name(const a3_context *ctx, a3_worker *worker, a3_voice *voice, float *mix, float *send, int frames,    \
+                     int64_t origin, int whole)                                                                    \
     {                                                                                                              \
-        float *send = ctx->send;                                                                                   \
         float inv_ramp = ctx->ramp_frames ? 1.0f / (float)ctx->ramp_frames : 0.0f;                                 \
         float g = (float)ctx->sample_rate * ctx->listener.head_radius / ctx->speed_of_sound;                       \
         float b_one = 1.0f / (1.0f + g), b_alpha = g / (1.0f + g), a1 = (1.0f - g) / (1.0f + g);                   \
@@ -781,69 +850,67 @@ static uint64_t delay_at_step(float frames, uint64_t step)
         float in_right = voice->filter[2], out_right = voice->filter[3];                                           \
         float low_left = voice->filter[4], low_right = voice->filter[5];                                           \
         int prime = voice->prime, separate = ITD || SHADOW || STEREO; /* the ears may hear differently */          \
-        const float *window = ctx->window, *window_right = ctx->window + A3_WINDOW_FRAMES;                         \
+        const float *window = worker->window, *window_right = worker->window + A3_WINDOW_FRAMES;                   \
+        const uint64_t *positions = worker->positions;                                                             \
+        uint64_t base = (uint64_t)((int64_t)positions[0] - origin) >> 32; /* where a whole voice's frame 0 reads */ \
+        const float *start = voice->start, *target = voice->target;                                                \
+        float delta[A3_PARAM_COUNT];                                                                               \
+        for (int j = 0; j < A3_PARAM_COUNT; j++) delta[j] = target[j] - start[j];                                  \
         uint32_t k = voice->ramp_done;                                                                             \
-        /* the delays once the ramp is over, worked out once */                                                    \
-        uint64_t still_left = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_LEFT], voice->step_target) : 0;     \
-        uint64_t still_right = ITD ? delay_at_step(voice->target[A3_PARAM_DELAY_RIGHT], voice->step_target) : 0;   \
-        (void)b_one; (void)b_alpha; (void)a1; (void)still_left; (void)still_right; (void)window_right;                     (void)separate; (void)send;                                                                                \
-        for (int i = 0; i < frames; i++) {                                                                         \
-            const float *p = voice->target;                                                                        \
-            float ramped[A3_PARAM_COUNT];                                                                          \
-            int ramping = k < ctx->ramp_frames;                                                                    \
-            if (ramping) {                                                                                         \
-                float t = (float)(++k) * inv_ramp;                                                                 \
-                for (int j = 0; j < A3_PARAM_COUNT; j++)                                                           \
-                    ramped[j] = voice->start[j] + (voice->target[j] - voice->start[j]) * t;                        \
-                p = ramped;                                                                                        \
-            }                                                                                                      \
-            uint64_t at = (uint64_t)((int64_t)ctx->positions[i] - origin);                                         \
-            float left, right, dry = 0.0f;                                                                         \
+        int ramping = k < ctx->ramp_frames ? (ctx->ramp_frames - k < (uint32_t)frames ? (int)(ctx->ramp_frames - k)  \
+                                                                                      : frames)                    \
+                                           : 0;                                                                    \
+        float gain_left, gain_right, send_gain = 0.0f, shelf_left = 0.0f, shelf_right = 0.0f, tilt_left = 0.0f;    \
+        float tilt_right = 0.0f, a = 1.0f, rest = 0.0f;                                                            \
+        uint64_t delay_left = 0, delay_right = 0;                                                                  \
+        (void)b_one; (void)b_alpha; (void)a1; (void)window_right; (void)separate; (void)send; (void)base;          \
+        (void)send_gain; (void)shelf_left; (void)shelf_right; (void)tilt_left; (void)tilt_right; (void)a;          \
+        (void)rest; (void)delay_left; (void)delay_right;                                                           \
+        int i = 0;                                                                                                 \
+        for (; i < ramping; i++) {                                                                                 \
+            float t = (float)(++k) * inv_ramp;                                                                     \
+            gain_left = start[A3_PARAM_GAIN_LEFT] + delta[A3_PARAM_GAIN_LEFT] * t;                                 \
+            gain_right = start[A3_PARAM_GAIN_RIGHT] + delta[A3_PARAM_GAIN_RIGHT] * t;                              \
             if (ITD) {                                                                                             \
-                uint64_t delay_left = still_left, delay_right = still_right;                                       \
-                if (ramping) {                                                                                     \
-                    uint64_t step = ctx->positions[i + 1] - ctx->positions[i]; /* this frame's step */            \
-                    delay_left = delay_at_step(p[A3_PARAM_DELAY_LEFT], step);                                      \
-                    delay_right = delay_at_step(p[A3_PARAM_DELAY_RIGHT], step);                                    \
-                }                                                                                                  \
-                left = read_window(window, at - delay_left);                                                       \
-                right = read_window(window, at - delay_right);                                                     \
-                if (SEND) dry = read_window(window, at);                                                           \
-            } else if (STEREO) {                                                                                   \
-                left = read_window(window, at);                                                                    \
-                right = read_window(window_right, at);                                                             \
-                dry = 0.5f * (left + right);                                                                       \
-            } else {                                                                                               \
-                dry = left = right = read_window(window, at);                                                      \
+                uint64_t step = positions[i + 1] - positions[i]; /* this frame's step */                           \
+                delay_left = delay_at_step(start[A3_PARAM_DELAY_LEFT] + delta[A3_PARAM_DELAY_LEFT] * t, step);     \
+                delay_right = delay_at_step(start[A3_PARAM_DELAY_RIGHT] + delta[A3_PARAM_DELAY_RIGHT] * t, step);  \
             }                                                                                                      \
-            if (SEND) send[i] += dry * p[A3_PARAM_SEND];                                                           \
-            (void)dry;                                                                                             \
             if (SHADOW) {                                                                                          \
-                float shadow_l = p[A3_PARAM_SHADOW_LEFT] * b_alpha, shadow_r = p[A3_PARAM_SHADOW_RIGHT] * b_alpha; \
-                float y_left = (b_one + shadow_l) * left + (b_one - shadow_l) * in_left - a1 * out_left;           \
-                float y_right = (b_one + shadow_r) * right + (b_one - shadow_r) * in_right - a1 * out_right;       \
-                in_left = left;                                                                                    \
-                in_right = right;                                                                                  \
-                left = out_left = y_left;                                                                          \
-                right = out_right = y_right;                                                                       \
+                float shadow_l = (start[A3_PARAM_SHADOW_LEFT] + delta[A3_PARAM_SHADOW_LEFT] * t) * b_alpha;        \
+                float shadow_r = (start[A3_PARAM_SHADOW_RIGHT] + delta[A3_PARAM_SHADOW_RIGHT] * t) * b_alpha;      \
+                shelf_left = b_one + shadow_l;                                                                     \
+                tilt_left = b_one - shadow_l;                                                                      \
+                shelf_right = b_one + shadow_r;                                                                    \
+                tilt_right = b_one - shadow_r;                                                                     \
             }                                                                                                      \
-            if (LOWPASS) { /* y = a x + (1 - a) y1: exactly x when a is 1 */                                       \
-                float a = p[A3_PARAM_LOWPASS], rest = 1.0f - a;                                                    \
-                if (prime) { /* switching on: from this frame, as if it had been running open */                   \
-                    low_left = left;                                                                               \
-                    low_right = right;                                                                             \
-                    prime = 0;                                                                                     \
-                }                                                                                                  \
-                if (separate) {                                                                                    \
-                    left = low_left = a * left + rest * low_left;                                                  \
-                    right = low_right = a * right + rest * low_right;                                              \
-                } else {                                                                                           \
-                    left = right = low_left = low_right = a * left + rest * low_left;                              \
-                }                                                                                                  \
+            if (LOWPASS) {                                                                                         \
+                a = start[A3_PARAM_LOWPASS] + delta[A3_PARAM_LOWPASS] * t;                                         \
+                rest = 1.0f - a;                                                                                   \
             }                                                                                                      \
-            mix[i * 2] += left * p[A3_PARAM_GAIN_LEFT];                                                            \
-            mix[i * 2 + 1] += right * p[A3_PARAM_GAIN_RIGHT];                                                      \
+            if (SEND) send_gain = start[A3_PARAM_SEND] + delta[A3_PARAM_SEND] * t;                                 \
+            GENERAL_FRAME(ITD, SHADOW, LOWPASS, STEREO, SEND)                                                      \
         }                                                                                                          \
+        gain_left = target[A3_PARAM_GAIN_LEFT];                                                                    \
+        gain_right = target[A3_PARAM_GAIN_RIGHT];                                                                  \
+        if (ITD) {                                                                                                 \
+            delay_left = delay_at_step(target[A3_PARAM_DELAY_LEFT], voice->step_target);                           \
+            delay_right = delay_at_step(target[A3_PARAM_DELAY_RIGHT], voice->step_target);                         \
+        }                                                                                                          \
+        if (SHADOW) {                                                                                              \
+            float shadow_l = target[A3_PARAM_SHADOW_LEFT] * b_alpha, shadow_r = target[A3_PARAM_SHADOW_RIGHT] * b_alpha; \
+            shelf_left = b_one + shadow_l;                                                                         \
+            tilt_left = b_one - shadow_l;                                                                          \
+            shelf_right = b_one + shadow_r;                                                                        \
+            tilt_right = b_one - shadow_r;                                                                         \
+        }                                                                                                          \
+        if (LOWPASS) {                                                                                             \
+            a = target[A3_PARAM_LOWPASS];                                                                          \
+            rest = 1.0f - a;                                                                                       \
+        }                                                                                                          \
+        if (SEND) send_gain = target[A3_PARAM_SEND];                                                               \
+        for (; i < frames; i++) GENERAL_FRAME(ITD, SHADOW, LOWPASS, STEREO, SEND)                                  \
+        voice->ramp_done = k;                                                                                      \
         if (SHADOW) {                                                                                              \
             voice->filter[0] = in_left;                                                                            \
             voice->filter[1] = out_left;                                                                           \
@@ -877,8 +944,10 @@ GENERAL_VARIANT(mix_read_stereo_lowpass, 0, 0, 1, 1, 0)
 GENERAL_VARIANT(mix_read_stereo_send, 0, 0, 0, 1, 1)
 GENERAL_VARIANT(mix_read_stereo_lowpass_send, 0, 0, 1, 1, 1)
 #undef GENERAL_VARIANT
+#undef GENERAL_FRAME
 
-typedef void (*general_mixer)(a3_context *ctx, a3_voice *voice, float *mix, int frames, int64_t origin);
+typedef void (*general_mixer)(const a3_context *ctx, a3_worker *worker, a3_voice *voice, float *mix, float *send,
+                              int frames, int64_t origin, int whole);
 /* by head cues (A3_HEAD_ITD 1, A3_HEAD_SHADOW 2), plus 4 with the low-pass filter, plus 8 with the send */
 static const general_mixer mono_mixers[16] = {
     mix_read, mix_read_itd, mix_read_shadow, mix_read_all,
@@ -908,12 +977,13 @@ static int send_on(const a3_context *ctx, const a3_voice *voice)
 }
 
 /*
- * Works out where each of the next frames (up to A3_BLOCK_FRAMES) of a voice plays (ctx->positions) and how many
+ * Works out where each of the next frames (up to A3_BLOCK_FRAMES) of a voice plays (positions) and how many
  * there are to play, which it returns, with the position after them and how far the ramp will have gone: a
  * non-looping voice stops right after its last buffer frame, or with head cues after exactly A3_HEAD_TAIL_FRAMES more
  * output frames, so where it stops does not depend on how the mixing is split.
  */
-static int walk(a3_context *ctx, const a3_source *source, a3_voice *voice, int frames, uint64_t *next, uint32_t *ramped)
+static int walk(const a3_context *ctx, uint64_t *positions, const a3_source *source, a3_voice *voice, int frames,
+                uint64_t *next, uint32_t *ramped)
 {
     uint64_t end = (uint64_t)source->buffer->frame_count << 32;
     if (source->looping && voice->position >= end) { /* gone round in the last block, or a shorter buffer swapped in */
@@ -937,13 +1007,23 @@ static int walk(a3_context *ctx, const a3_source *source, a3_voice *voice, int f
         add_remainder = magnitude % ramp;
     }
     int n = 0;
+    /* A step that does not change, and every frame before the end (or looping): one add a frame. */
+    if (!walking && (source->looping ||
+                     (position < end && (end - 1 - position) / voice->step_target >= (uint64_t)(frames - 1)))) {
+        step = voice->step_target;
+        for (; n < frames; n++) {
+            positions[n] = position;
+            position += step;
+        }
+        k = k < ramp ? (ramp - k < (uint32_t)frames ? ramp : k + (uint32_t)frames) : k;
+    }
     for (; n < frames; n++) {
         if (!source->looping && position >= end) {
             /* past the end: only silence is left (stopping here saves the work), or the head cues' tail */
             if (!head || voice->tail >= A3_HEAD_TAIL_FRAMES) break;
             voice->tail++;
         }
-        ctx->positions[n] = position;
+        positions[n] = position;
         if (k < ramp) {
             k++;
             if (walking) {
@@ -960,7 +1040,7 @@ static int walk(a3_context *ctx, const a3_source *source, a3_voice *voice, int f
         }
         position += step;
     }
-    ctx->positions[n] = position;
+    positions[n] = position;
     *next = position;
     *ramped = k;
     return n;
@@ -979,7 +1059,7 @@ static void walked(const a3_source *source, a3_voice *voice, uint64_t position, 
 /* A virtual voice: through the buffer as mix_general would take it, without a sound. While its step is not
    ramping, the whole block in one go, to the same position (the steps are whole numbers, 32.32), except in a
    head-cue tail. */
-static void mix_virtual(a3_context *ctx, const a3_source *source, a3_voice *voice, int frames)
+static void mix_virtual(const a3_context *ctx, a3_worker *worker, const a3_source *source, a3_voice *voice, int frames)
 {
     uint64_t end = (uint64_t)source->buffer->frame_count << 32, step = voice->step_target;
     if (voice->ramp_done >= ctx->ramp_frames && source->looping) {
@@ -1000,17 +1080,18 @@ static void mix_virtual(a3_context *ctx, const a3_source *source, a3_voice *voic
     }
     uint64_t position;
     uint32_t k;
-    walk(ctx, source, voice, frames, &position, &k);
+    walk(ctx, worker->positions, source, voice, frames, &position, &k);
     walked(source, voice, position, k);
 }
 
 /* Mixes frames (up to A3_BLOCK_FRAMES) of one voice that reads between frames: walks it, fills the window with the
    buffer frames its positions (and the delayed ear) read, and mixes. */
-static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voice, float *mix, int frames)
+static void mix_general(const a3_context *ctx, a3_worker *worker, const a3_source *source, a3_voice *voice, float *mix,
+                        float *send, int frames)
 {
     uint64_t position;
     uint32_t k;
-    int n = walk(ctx, source, voice, frames, &position, &k);
+    int n = walk(ctx, worker->positions, source, voice, frames, &position, &k);
     if (n > 0) {
         /* the window: from the longest delay before the first frame to a frame after the last */
         uint64_t longest = 0;
@@ -1023,16 +1104,19 @@ static void mix_general(a3_context *ctx, const a3_source *source, a3_voice *voic
             uint64_t fastest = voice->step_start > voice->step_target ? voice->step_start : voice->step_target;
             longest = (delay_at_step(most, fastest) >> 32) + 1;
         }
-        int64_t first = (int64_t)(ctx->positions[0] >> 32) - (int64_t)longest;
-        int64_t last = (int64_t)(ctx->positions[n - 1] >> 32) + 1;
-        fill_window(ctx, source, voice, first, (int)(last - first + 1));
+        int64_t first = (int64_t)(worker->positions[0] >> 32) - (int64_t)longest;
+        int64_t last = (int64_t)(worker->positions[n - 1] >> 32) + 1;
+        fill_window(worker->window, source, voice, first, (int)(last - first + 1));
         int64_t origin = first * (int64_t)FIXED_ONE;
         int lowpass = lowpass_on(ctx, voice), sending = send_on(ctx, voice);
+        /* at whole frames one after another: a step of exactly 1 all through, from a whole frame */
+        int whole = (uint32_t)worker->positions[0] == 0 && voice->step_target == FIXED_ONE &&
+                    (voice->step_start == FIXED_ONE || voice->ramp_done >= ctx->ramp_frames);
         if (stereo(source->buffer))
-            stereo_mixers[(lowpass ? 1 : 0) | (sending ? 2 : 0)](ctx, voice, mix, n, origin);
+            stereo_mixers[(lowpass ? 1 : 0) | (sending ? 2 : 0)](ctx, worker, voice, mix, send, n, origin, whole);
         else
-            mono_mixers[(voice->head_cues & A3_HEAD_ALL) | (lowpass ? 4 : 0) | (sending ? 8 : 0)](ctx, voice, mix, n,
-                                                                                                 origin);
+            mono_mixers[(voice->head_cues & A3_HEAD_ALL) | (lowpass ? 4 : 0) | (sending ? 8 : 0)](ctx, worker, voice, mix,
+                                                                                                 send, n, origin, whole);
     }
 
     walked(source, voice, position, k);
@@ -1047,33 +1131,87 @@ static int plain(const a3_context *ctx, const a3_voice *voice)
            !send_on(ctx, voice);
 }
 
-/* Mixes one block of every playing voice into ctx->mix, in source order, then the reverb bus. A block does not
-   cross a multiple of A3_BLOCK_FRAMES frames since a3_init, where the voice limit chooses again. */
-static void mix_block(a3_context *ctx, int frames)
+/* Mixes the block of voices first to first + count - 1 in voice order: into the block if the range starts at 0, into
+   their lanes if not (and the context has them). */
+void a3_block_mix(a3_context *ctx, a3_worker *worker, int first, int count)
 {
-    if (ctx->last_limit && ctx->frame % A3_BLOCK_FRAMES == 0) choose(ctx);
-    memset(ctx->mix, 0, sizeof(float) * 2 * (size_t)frames);
-    if (ctx->reverb) memset(ctx->send, 0, sizeof(float) * (size_t)frames);
-    for (int i = 0; i < ctx->source_count; i++) {
+    int frames = ctx->block, laned = first != 0 && ctx->lanes;
+    for (int i = first; i < first + count && i < ctx->source_count; i++) {
         a3_voice *voice = &ctx->voices[i];
+        const a3_source *source = &ctx->sources[i];
         if (voice->play_count == 0 || voice->finished) continue;
         if (voice->state && silent(ctx, voice)) {
             voice->state = A3_VOICE_VIRTUAL;
-            mix_virtual(ctx, &ctx->sources[i], voice, frames);
-        } else if (plain(ctx, voice))
-            mix_panned(ctx, &ctx->sources[i], voice, ctx->mix, frames);
-        else
-            mix_general(ctx, &ctx->sources[i], voice, ctx->mix, frames);
+            mix_virtual(ctx, worker, source, voice, frames);
+            continue;
+        }
+        float *mix = ctx->mix, *send = ctx->send;
+        if (laned) { /* its lane starts silent: the sum of the lanes in order is the sum on one thread */
+            mix = ctx->lanes + (size_t)i * A3_LANE_FLOATS;
+            send = mix + A3_BLOCK_FRAMES * 2;
+            memset(mix, 0, sizeof(float) * 2 * (size_t)frames);
+            voice->lane = 1;
+        }
+        if (plain(ctx, voice)) {
+            mix_panned(ctx, source, voice, mix, frames);
+        } else {
+            if (laned && send_on(ctx, voice)) {
+                memset(send, 0, sizeof(float) * (size_t)frames);
+                voice->lane = 3;
+            }
+            mix_general(ctx, worker, source, voice, mix, send, frames);
+        }
+    }
+}
+
+/* The next block: up to the next multiple of A3_BLOCK_FRAMES frames since a3_init, where the voice limit chooses
+   again. */
+int a3_block_begin(a3_context *ctx)
+{
+    int left = ctx->call_frames - ctx->call_done, room = A3_BLOCK_FRAMES - (int)(ctx->frame % A3_BLOCK_FRAMES);
+    ctx->block = left < room ? left : room;
+    if (ctx->block <= 0) return ctx->block = 0;
+    if (ctx->last_limit && ctx->frame % A3_BLOCK_FRAMES == 0) choose(ctx);
+    memset(ctx->mix, 0, sizeof(float) * 2 * (size_t)ctx->block);
+    if (ctx->reverb) memset(ctx->send, 0, sizeof(float) * (size_t)ctx->block);
+    return ctx->block;
+}
+
+/* The block's end: the lanes added in voice order, then the reverb bus. */
+static void end_block(a3_context *ctx)
+{
+    int frames = ctx->block;
+    if (ctx->lanes) {
+        for (int i = 0; i < ctx->source_count; i++) {
+            a3_voice *voice = &ctx->voices[i];
+            if (!voice->lane) continue;
+            const float *lane = ctx->lanes + (size_t)i * A3_LANE_FLOATS;
+            for (int j = 0; j < frames * 2; j++) ctx->mix[j] += lane[j];
+            if (voice->lane & 2)
+                for (int j = 0; j < frames; j++) ctx->send[j] += lane[A3_BLOCK_FRAMES * 2 + j];
+            voice->lane = 0;
+        }
     }
     if (ctx->reverb) a3_reverb_process(ctx->reverb, ctx->send, ctx->mix, frames);
     ctx->frame += (uint64_t)frames;
 }
 
-/* How many of the frames left to mix go in the next block: up to the next multiple of A3_BLOCK_FRAMES. */
-static int block_frames(const a3_context *ctx, int left)
+void a3_block_end_float(a3_context *ctx, float *out)
 {
-    int room = A3_BLOCK_FRAMES - (int)(ctx->frame % A3_BLOCK_FRAMES);
-    return left < room ? left : room;
+    end_block(ctx);
+    memcpy(out + (size_t)ctx->call_done * 2, ctx->mix, sizeof(float) * 2 * (size_t)ctx->block);
+    ctx->call_done += ctx->block;
+}
+
+void a3_block_end_s16(a3_context *ctx, int16_t *out)
+{
+    end_block(ctx);
+    int16_t *dst = out + (size_t)ctx->call_done * 2;
+    for (int i = 0; i < ctx->block * 2; i++) {
+        float v = floorf(ctx->mix[i] * S16_SCALE + 0.5f);
+        dst[i] = (int16_t)(v >= 32767.0f ? 32767 : v <= -32768.0f ? -32768 : (int)v);
+    }
+    ctx->call_done += ctx->block;
 }
 
 /* Once per mix call: every voice aimed at what its source asks for, then the voice limit's choice if anything it
@@ -1099,26 +1237,28 @@ static void prepare(a3_context *ctx)
         choose(ctx);
 }
 
-void a3_mix_float(a3_context *ctx, float *out, int frames)
+void a3_mix_begin(a3_context *ctx, int frames)
 {
     prepare(ctx);
-    for (int start = 0, n; start < frames; start += n) {
-        n = block_frames(ctx, frames - start);
-        mix_block(ctx, n);
-        memcpy(out + start * 2, ctx->mix, sizeof(float) * 2 * (size_t)n);
+    ctx->call_frames = frames > 0 ? frames : 0;
+    ctx->call_done = 0;
+    ctx->block = 0;
+}
+
+void a3_mix_float(a3_context *ctx, float *out, int frames)
+{
+    a3_mix_begin(ctx, frames);
+    while (a3_block_begin(ctx) > 0) {
+        a3_block_mix(ctx, &ctx->worker, 0, ctx->source_count);
+        a3_block_end_float(ctx, out);
     }
 }
 
 void a3_mix_s16(a3_context *ctx, int16_t *out, int frames)
 {
-    prepare(ctx);
-    for (int start = 0, n; start < frames; start += n) {
-        n = block_frames(ctx, frames - start);
-        mix_block(ctx, n);
-        int16_t *dst = out + start * 2;
-        for (int i = 0; i < n * 2; i++) {
-            float v = floorf(ctx->mix[i] * S16_SCALE + 0.5f);
-            dst[i] = (int16_t)(v >= 32767.0f ? 32767 : v <= -32768.0f ? -32768 : (int)v);
-        }
+    a3_mix_begin(ctx, frames);
+    while (a3_block_begin(ctx) > 0) {
+        a3_block_mix(ctx, &ctx->worker, 0, ctx->source_count);
+        a3_block_end_s16(ctx, out);
     }
 }
