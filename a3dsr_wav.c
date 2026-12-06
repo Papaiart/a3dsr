@@ -121,9 +121,10 @@ int a3_wav_load(a3_wav *wav, const void *data, size_t size, int flags)
     wav->frame_count = frames;
     wav->sample_rate = sample_rate;
     wav->channels = out_channels;
-    if (out_channels == 1) wav->buffer.samples = out;
-    wav->buffer.frame_count = out_channels == 1 ? frames : 0;
+    wav->buffer.samples = out;
+    wav->buffer.frame_count = frames;
     wav->buffer.sample_rate = sample_rate;
+    wav->buffer.channels = out_channels;
     return 1;
 }
 

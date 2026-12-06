@@ -5,8 +5,9 @@
 /*
  * How long mixing takes: 64 looping sources moving around the listener, 60 seconds of 48 kHz stereo mixed in
  * 10 ms calls (moving every call, so every voice ramps all the time), into 16-bit output: panned; panned with
- * Doppler (each voice's speed changing every call, so it reads between frames and its step ramps); and with
- * every head cue.
+ * Doppler (each voice's speed changing every call, so it reads between frames and its step ramps); panned behind
+ * walls (each voice's occlusion changing every call, so its low-pass filter runs and ramps); with every head cue;
+ * and stereo buffers playing relative to the listener.
  *
  *   a3dsr_bench
  */
@@ -20,20 +21,21 @@
 #define SECONDS 60
 #define STEP (RATE / 100)
 
-static int16_t noise[RATE];
+static int16_t noise[RATE], noise2[RATE * 2];
 static a3_source sources[SOURCES];
 static a3_voice voices[SOURCES];
 static int16_t out[STEP * 2];
 
-static a3_buffer buffer = { noise, RATE, RATE };
+static a3_buffer buffer = { noise, RATE, RATE }, stereo_buffer = { noise2, RATE, RATE, 2 };
 
-static void run(const char *name, uint8_t cues, int doppler)
+static void run(const char *name, uint8_t cues, int doppler, int occluded, int stereo)
 {
     a3_context ctx;
     a3_init(&ctx, RATE, sources, voices, SOURCES);
     for (int i = 0; i < SOURCES; i++) {
         a3_source_init(&sources[i]);
-        sources[i].buffer = &buffer;
+        sources[i].buffer = stereo ? &stereo_buffer : &buffer;
+        sources[i].relative = (uint8_t)stereo;
         sources[i].looping = 1;
         sources[i].play_count = 1;
         sources[i].head_cues = cues;
@@ -48,6 +50,7 @@ static void run(const char *name, uint8_t cues, int doppler)
             sources[i].position = a3_vec3_make(radius * cosf(angle), 0.0f, radius * sinf(angle));
             if (doppler) /* round the listener and in and out: a speed towards it that keeps changing */
                 sources[i].velocity = a3_vec3_make(-radius * sinf(angle), 0.0f, radius * cosf(angle) + 5.0f);
+            if (occluded) sources[i].occlusion = 0.5f + 0.5f * sinf(3.0f * angle);
         }
         a3_mix_s16(&ctx, out, STEP);
         checksum = checksum * 31u + (uint16_t)out[0] + (uint16_t)out[STEP * 2 - 1];
@@ -66,9 +69,13 @@ int main(void)
     for (int i = 0; i < RATE; i++) {
         seed = seed * 1664525u + 1013904223u;
         noise[i] = (int16_t)((int32_t)(seed >> 16) - 32768) / 8;
+        noise2[i * 2] = noise[i];
+        noise2[i * 2 + 1] = (int16_t)(noise[i] ^ 0x5A5);
     }
-    run("panned", 0, 0);
-    run("panned with Doppler", 0, 1);
-    run("head cues", A3_HEAD_ALL, 0);
+    run("panned", 0, 0, 0, 0);
+    run("panned with Doppler", 0, 1, 0, 0);
+    run("panned, occluded", 0, 0, 1, 0);
+    run("head cues", A3_HEAD_ALL, 0, 0, 0);
+    run("stereo", 0, 0, 0, 1);
     return 0;
 }

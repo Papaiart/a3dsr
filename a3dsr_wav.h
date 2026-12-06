@@ -30,7 +30,7 @@ typedef struct {
     uint32_t frame_count;
     uint32_t sample_rate;
     int channels;         /* 1 or 2 (always 1 with A3_WAV_MONO) */
-    a3_buffer buffer;     /* the samples as a mono a3_buffer; samples NULL when channels is 2 */
+    a3_buffer buffer;     /* the samples as an a3_buffer, ready to play */
     const char *error;    /* why loading failed; NULL on success */
 } a3_wav;
 

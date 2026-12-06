@@ -41,6 +41,18 @@
  * Doppler, as in OpenAL: with u the unit direction from the source to the listener, the step is scaled by
  * (c - f * listener.velocity . u) / (c - f * source.velocity . u), c = speed_of_sound, f = doppler_factor. The
  * speeds along u are held at most c / f. Sources and listeners that do not move (velocity 0) get none.
+ *
+ * Muffling: a source can be heard through a one-pole low-pass filter, y = a x + (1 - a) y1, set by the gain it
+ * leaves at A3_HF_REFERENCE (5 kHz), as in OpenAL's EFX: the product of the source's occlusion (occlusion_hf ^
+ * occlusion) and the air between (air_hf_per_metre ^ distance). The filter's gain at DC is always 1; occlusion also
+ * scales the whole sound by occlusion_gain ^ occlusion. A source that keeps all its high frequencies (the default)
+ * does not run the filter. The coefficient slides with the ramp; when the filter switches on in the middle of a
+ * sound, it starts from the frame it hears first, so it does not click.
+ *
+ * Stereo buffers (a3_buffer.channels 2) play their left channel on the left and their right on the right, faded
+ * by distance, occlusion and air but not panned and without head cues: for music, ambience and UI sounds. A
+ * relative source (a3_source.relative) is placed around the listener rather than in the world, so it follows
+ * the listener; at (0, 0, 0) it plays in the middle of the head at full gain.
  */
 
 #include <stdint.h>
@@ -54,17 +66,20 @@
 #define A3_MIN_STEP (1.0 / 16.0) /* the slowest a voice plays through its buffer: four octaves down */
 #define A3_MAX_STEP 4.0          /* the fastest: two octaves up */
 #define A3_MAX_RAMP_FRAMES (1u << 20) /* the longest ramp: 21 s at 48 kHz; longer ones are held to it */
+#define A3_HF_REFERENCE 5000.0f /* hertz: where the low-pass filter's gain is given, as in OpenAL's EFX */
+#define A3_MIN_HF_GAIN 0.01f    /* the most the low-pass filter takes off at A3_HF_REFERENCE: -40 dB */
 /* the context's window: a block at the fastest step, the longest delay at the fastest step, and a frame either side */
 #define A3_WINDOW_FRAMES ((A3_BLOCK_FRAMES + A3_MAX_DELAY_FRAMES) * 4 + 4)
 
 typedef struct { float x, y, z; } a3_vec3;
 
-/* Mono 16-bit PCM at any sample rate: it is resampled to the context's (0 is taken as the context's). At most
-   2^31 frames. */
+/* 16-bit PCM at any sample rate: it is resampled to the context's (0 is taken as the context's). At most 2^31
+   frames. */
 typedef struct {
-    const int16_t *samples;
+    const int16_t *samples;  /* frame_count * channels, interleaved left, right */
     uint32_t frame_count;
     uint32_t sample_rate;
+    int channels;            /* 2: stereo; anything else (0 in a zeroed buffer): mono */
 } a3_buffer;
 
 /*
@@ -98,18 +113,24 @@ typedef struct {
        as recorded. a3_source_init sets 1. */
     float pitch;
     a3_vec3 velocity;         /* metres per second, for Doppler; 0 = still */
+    /* How much is in the way, from 0 (nothing, the default) to 1 (as much as the context's occlusion_gain and
+       occlusion_hf say); in between it scales both in decibels. The game works it out, say from a ray. */
+    float occlusion;
     uint8_t head_cues;        /* A3_HEAD_ITD | A3_HEAD_SHADOW, for headphones; 0 = equal-power panning */
     uint8_t looping;          /* 1: start again from the first frame after the last */
+    /* 1: position and velocity are around the listener, not in the world: x to its right, y up, -z ahead; the
+       listener's own position, orientation and velocity do not count (its gain and head do). */
+    uint8_t relative;
     /* 0 = stopped. Any other value plays the buffer; changing it to another non-zero value (add one) starts it
        again from the first frame. */
     uint32_t play_count;
 } a3_source;
 
-/* What a voice ramps when it changes: the gain of each ear, the delay of each ear (frames) and the head shadow
-   of each ear (alpha, the gain of the high frequencies). */
+/* What a voice ramps when it changes: the gain of each ear, the delay of each ear (frames), the head shadow
+   of each ear (alpha, the gain of the high frequencies) and the low-pass filter's coefficient (1 = open). */
 enum {
     A3_PARAM_GAIN_LEFT, A3_PARAM_GAIN_RIGHT, A3_PARAM_DELAY_LEFT, A3_PARAM_DELAY_RIGHT,
-    A3_PARAM_SHADOW_LEFT, A3_PARAM_SHADOW_RIGHT, A3_PARAM_COUNT
+    A3_PARAM_SHADOW_LEFT, A3_PARAM_SHADOW_RIGHT, A3_PARAM_LOWPASS, A3_PARAM_COUNT
 };
 
 /* The mixer's state for one source. Zero it once (a3_init does); after that only the mixer writes it. */
@@ -122,11 +143,14 @@ typedef struct {
     uint8_t finished;    /* a non-looping buffer has played to its end */
     uint8_t started;     /* the parameters have been set: the next change ramps to its new values */
     uint8_t wrapped;     /* a looping buffer has gone round: the delayed ear reads its end, not silence */
-    uint8_t head_cues;   /* the source's head_cues at the last mix call */
+    uint8_t head_cues;   /* the source's head_cues at the last mix call (0 for a stereo buffer) */
+    uint8_t prime;       /* the low-pass filters start from the next frame they hear, not from their state */
     /* the ramp: from start to target over ctx->ramp_frames frames, done frames of it so far */
     float start[A3_PARAM_COUNT], target[A3_PARAM_COUNT];
     uint32_t ramp_done;
-    float filter[4];     /* the head shadow filters: last input and output, left, then right */
+    /* the head shadow filters' last input and output, left, then right; the low-pass filters' last output, left
+       and right */
+    float filter[6];
 } a3_voice;
 
 typedef struct {
@@ -145,25 +169,31 @@ typedef struct {
     uint32_t ramp_frames;
     float speed_of_sound; /* metres per second; a3_init sets 343 */
     float doppler_factor; /* 1 = as physics has it, 0 = no Doppler; a3_init sets 1 */
+    /* What a fully occluded source (occlusion 1) keeps: of its gain (a3_init sets 0.5, -6 dB), and on top of
+       that, of its high frequencies at A3_HF_REFERENCE (a3_init sets 0.1, -20 dB). */
+    float occlusion_gain, occlusion_hf;
+    /* What a metre of air leaves of the high frequencies at A3_HF_REFERENCE, over the distance to a source (up to
+       its max_distance): 1 = none (a3_init), 0.994 is OpenAL's (about 0.05 dB a metre). */
+    float air_hf_per_metre;
     a3_listener listener;
     a3_source *sources;
     a3_voice *voices;
     int source_count;
     float mix[A3_BLOCK_FRAMES * 2]; /* the accumulator, interleaved left, right */
-    /* scratch for the voices that read between frames: their buffer's samples around the block, and where each
-       frame plays */
-    float window[A3_WINDOW_FRAMES];
+    /* scratch for the voices that read between frames: their buffer's samples around the block (a stereo
+       buffer's right channel in the second half), and where each frame plays */
+    float window[A3_WINDOW_FRAMES * 2];
     uint64_t positions[A3_BLOCK_FRAMES + 1]; /* and where the frame after the last would play */
 } a3_context;
 
 /* Sets up a context for output at sample_rate, mixing source_count sources with their voices (both arrays the
    caller's, source_count long). Zeroes the voices; the sources are left as they are. The listener starts at
    the origin, looking down -Z, gain 1, with a head of radius 0.0875 m, still; sound travels at 343 m/s, with
-   a Doppler factor of 1. */
+   a Doppler factor of 1; occlusion keeps 0.5 of the gain and 0.1 of the high frequencies; the air takes none. */
 void a3_init(a3_context *ctx, uint32_t sample_rate, a3_source *sources, a3_voice *voices, int source_count);
 
 /* A stopped source with gain 1, pitch 1, the inverse model with reference 1, max 1000 and rolloff 1, still at
-   the origin: a point, panned with equal power. */
+   the origin of the world: a point, panned with equal power, not occluded. */
 void a3_source_init(a3_source *source);
 
 /* Mixes frames frames of every source into out: frames * 2 samples, interleaved left, right. The float output
@@ -197,6 +227,14 @@ float a3_shadow_gain(float ear_cosine);
 /* How much faster the source sounds to the listener because of their motion (1 = no change), before the
    clamping of the step. */
 float a3_doppler(const a3_context *ctx, const a3_source *source);
+
+/* What the source keeps of its high frequencies at A3_HF_REFERENCE, from its occlusion and the air between it and
+   the listener: 1 = all (the filter off), never below A3_MIN_HF_GAIN. */
+float a3_source_hf_gain(const a3_context *ctx, const a3_source *source);
+
+/* The coefficient a of the one-pole low-pass filter y = a x + (1 - a) y1 whose gain at A3_HF_REFERENCE (or at
+   Nyquist, if that is lower) is hf_gain, at a sample rate: 1 for an hf_gain of 1 or more. */
+float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain);
 
 a3_vec3 a3_vec3_make(float x, float y, float z);
 

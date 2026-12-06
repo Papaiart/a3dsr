@@ -162,13 +162,15 @@ static void test_stereo(void)
     CHECK(wav.channels == 2 && wav.frame_count == 5, "stereo stays stereo: %d ch, %u frames", wav.channels,
           wav.frame_count);
     EXPECT_SAMPLES(100, 200, -1, -2, 32767, 32767, -32768, -32768, 1, -2);
-    CHECK(!wav.buffer.samples && wav.buffer.frame_count == 0, "no mono a3_buffer for stereo");
+    CHECK(wav.buffer.samples == wav.samples && wav.buffer.frame_count == 5 && wav.buffer.channels == 2,
+          "a stereo a3_buffer: %u frames, %d ch", wav.buffer.frame_count, wav.buffer.channels);
     a3_wav_free(&wav);
 
     /* Mixed down: the mean, rounded down: 150; -3 / 2 = -1.5 -> -2; 32767; -32768; -1 / 2 = -0.5 -> -1. */
     put_stereo();
     CHECK(load(A3_WAV_MONO), "stereo loads as mono");
-    CHECK(wav.channels == 1 && wav.frame_count == 5 && wav.buffer.samples == wav.samples, "mixed down to mono");
+    CHECK(wav.channels == 1 && wav.frame_count == 5 && wav.buffer.samples == wav.samples && wav.buffer.channels == 1,
+          "mixed down to mono");
     EXPECT_SAMPLES(150, -2, 32767, -32768, -1);
     a3_wav_free(&wav);
 

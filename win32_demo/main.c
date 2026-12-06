@@ -17,6 +17,8 @@
  *   O       orbit on / off
  *   Up / Down      orbit faster / slower
  *   R       the source's radius: a point, or 1 m (it surrounds you when it comes closer)
+ *   W       a wall between you and the sound: none, half (occlusion 0.5), whole (occlusion 1)
+ *   M       music on / off: a stereo loop played relative to you, so it stays with you as you turn
  *   Left / Right   turn your head
  *   Space   start / stop the sound
  *   Esc     quit
@@ -53,7 +55,9 @@ typedef struct {
     uint8_t cues;
     uint8_t playing;
     uint8_t doppler;
+    uint8_t music;
     float radius;
+    float occlusion;
 } controls;
 
 /* Three copies of the controls; the triple buffer says which one each thread may touch. */
@@ -70,9 +74,9 @@ static const controls *latest(void) { return &slots[a3_triple_front(&triple)]; }
 
 /* the audio thread's own state */
 static a3_context ctx;
-static a3_source sources[1];
-static a3_voice voices[1];
-static a3_buffer sound;
+static a3_source sources[2]; /* the sound you move, and the music */
+static a3_voice voices[2];
+static a3_buffer sound, music;
 static int16_t buffers[BUFFER_COUNT][BUFFER_FRAMES * 2];
 static WAVEHDR headers[BUFFER_COUNT];
 static HWAVEOUT device;
@@ -89,8 +93,11 @@ static void fill(int i)
     ctx.doppler_factor = c->doppler ? 1.0f : 0.0f;
     s->head_cues = c->cues;
     s->radius = c->radius;
+    s->occlusion = c->occlusion;
     if (c->playing && s->play_count == 0) s->play_count = ++play_count;
     if (!c->playing) s->play_count = 0;
+    if (c->music && sources[1].play_count == 0) sources[1].play_count = ++play_count;
+    if (!c->music) sources[1].play_count = 0;
     ctx.listener.forward = a3_vec3_make(sinf(c->heading), 0.0f, -cosf(c->heading));
     a3_mix_s16(&ctx, buffers[i], BUFFER_FRAMES);
 
@@ -154,6 +161,9 @@ static void stop_audio(HANDLE thread)
 
 /* A loop of one second: eight short bursts of noise (easy to place: they have every frequency) over a low buzz. */
 static int16_t synth[RATE];
+/* Two seconds of stereo "music": two chords, A minor and F major, as soft sawtooth pads, the lower notes on the
+   left and the upper ones on the right. */
+static int16_t pad[RATE * 2 * 2];
 static void make_sound(void)
 {
     uint32_t seed = 7;
@@ -169,8 +179,28 @@ static void make_sound(void)
     sound.sample_rate = RATE;
 }
 
+static void make_music(void)
+{
+    static const float chords[2][4] = { { 110.0f, 220.0f, 261.63f, 329.63f }, { 87.31f, 174.61f, 220.0f, 261.63f } };
+    for (int i = 0; i < RATE * 2; i++) {
+        const float *notes = chords[i / RATE];
+        float t = (float)(i % RATE) / (float)RATE, envelope = fminf(t * 8.0f, 1.0f) * fminf((1.0f - t) * 8.0f, 1.0f);
+        float side[2] = { 0.0f, 0.0f };
+        for (int n = 0; n < 4; n++) {
+            float phase = fmodf((float)i * notes[n] / (float)RATE, 1.0f);
+            side[n / 2] += 2.0f * phase - 1.0f;
+        }
+        pad[i * 2] = (int16_t)(2500.0f * envelope * side[0]);
+        pad[i * 2 + 1] = (int16_t)(2500.0f * envelope * side[1]);
+    }
+    music.samples = pad;
+    music.frame_count = RATE * 2;
+    music.sample_rate = RATE;
+    music.channels = 2;
+}
+
 /* the window's state */
-static controls ui = { { 0.0f, 0.0f, -ORBIT_Z }, { 0.0f, 0.0f, 0.0f }, 0.0f, 0, 1, 1, 0.0f };
+static controls ui = { { 0.0f, 0.0f, -ORBIT_Z }, { 0.0f, 0.0f, 0.0f }, 0.0f, 0, 1, 1, 0, 0.0f, 0.0f };
 static int orbit = 1, dragging;
 static float orbit_angle, orbit_speed = 1.5f; /* radians a second: 9 m/s at the front and back */
 static a3_vec3 last_source;
@@ -256,6 +286,18 @@ static void paint(HDC target)
     if (ui.radius > 0.0f) circle(dc, sx, sy, (int)(ui.radius * PIXELS_PER_METRE));
     MoveToEx(dc, width / 2, height / 2, NULL);
     LineTo(dc, sx, sy);
+    HPEN wall_pen = CreatePen(PS_SOLID, 2 + (int)(ui.occlusion * 6.0f), RGB(150, 150, 165));
+    if (ui.occlusion > 0.0f) { /* a wall across the middle of the line, 2 m long */
+        float mx = (float)(width / 2 + sx) * 0.5f, my = (float)(height / 2 + sy) * 0.5f;
+        float dx = (float)(sx - width / 2), dy = (float)(sy - height / 2), length = sqrtf(dx * dx + dy * dy);
+        if (length > 1.0f) {
+            float half = PIXELS_PER_METRE / length;
+            SelectObject(dc, wall_pen);
+            MoveToEx(dc, (int)(mx - dy * half), (int)(my + dx * half), NULL);
+            LineTo(dc, (int)(mx + dy * half), (int)(my - dx * half));
+            SelectObject(dc, source_pen);
+        }
+    }
     HBRUSH source_brush = CreateSolidBrush(ui.playing ? RGB(255, 170, 60) : RGB(110, 90, 60));
     SelectObject(dc, source_brush);
     circle(dc, sx, sy, 7);
@@ -283,7 +325,7 @@ static void paint(HDC target)
         line += 18;                                                                                                \
     } while (0)
     TEXT_LINE("A3DSR - drag the sound with the mouse. H head cues, D Doppler, O orbit, Up/Down orbit speed,");
-    TEXT_LINE("R radius, Left/Right turn, Space start/stop");
+    TEXT_LINE("R radius, W wall, M music, Left/Right turn, Space start/stop");
     TEXT_LINE("head cues: %s", cue_names[ui.cues & 3]);
     TEXT_LINE("distance %.2f m, pan %+.2f, orbit %s (%.1f rad/s), radius %.0f m", distance, pan, orbit ? "on" : "off",
               orbit_speed, ui.radius);
@@ -295,6 +337,11 @@ static void paint(HDC target)
     if (ui.cues & A3_HEAD_SHADOW)
         TEXT_LINE("high frequencies: left x%.2f, right x%.2f (before the rear shadow)", a3_shadow_gain(-pan),
                   a3_shadow_gain(pan));
+    moving.occlusion = ui.occlusion;
+    if (ui.occlusion > 0.0f)
+        TEXT_LINE("wall: occlusion %.1f, gain x%.2f, at 5 kHz x%.2f", ui.occlusion,
+                  powf(formulas.occlusion_gain, ui.occlusion), a3_source_hf_gain(&formulas, &moving));
+    TEXT_LINE("music (stereo, relative to you): %s", ui.music ? "on" : "off");
 
     /* the output level of the last buffer */
     int levels[2] = { (int)peak_left, (int)peak_right };
@@ -313,6 +360,7 @@ static void paint(HDC target)
     DeleteObject(ring);
     DeleteObject(head_pen);
     DeleteObject(source_pen);
+    DeleteObject(wall_pen);
     DeleteObject(source_brush);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -351,6 +399,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
         case VK_UP: orbit_speed = fminf(orbit_speed * 1.25f, 8.0f); break;
         case VK_DOWN: orbit_speed = fmaxf(orbit_speed / 1.25f, 0.2f); break;
         case 'R': ui.radius = ui.radius > 0.0f ? 0.0f : 1.0f; break;
+        case 'W': ui.occlusion = ui.occlusion >= 1.0f ? 0.0f : ui.occlusion + 0.5f; break;
+        case 'M': ui.music = !ui.music; break;
         case VK_SPACE: ui.playing = !ui.playing; break;
         case VK_LEFT: ui.heading -= PI / 12.0f; break;
         case VK_RIGHT: ui.heading += PI / 12.0f; break;
@@ -395,11 +445,16 @@ static int load_sound(const char *path, a3_wav *wav)
 
 static void setup_mixer(void)
 {
-    a3_init(&ctx, RATE, sources, voices, 1);
+    make_music();
+    a3_init(&ctx, RATE, sources, voices, 2);
     a3_source_init(&sources[0]);
     sources[0].buffer = &sound;
     sources[0].looping = 1;
     sources[0].reference_distance = 1.5f;
+    a3_source_init(&sources[1]); /* at (0, 0, 0) around the listener: in the middle of the head, at full gain */
+    sources[1].buffer = &music;
+    sources[1].looping = 1;
+    sources[1].relative = 1;
     a3_triple_init(&triple);
     for (int i = 0; i < 3; i++) slots[i] = ui;
 }
@@ -438,12 +493,14 @@ static int save_picture(const char *path)
     return ok;
 }
 
-/* No window: 1.5 s of the sound going round fast, with every head cue and Doppler, then a report of what was
-   played and the pitch the Doppler shift gave it at its fastest towards and away. */
+/* No window: 1.5 s of the sound going round fast, with every head cue and Doppler, behind half a wall for the second
+   half, with the music, then a report of what was played and the pitch the Doppler shift gave it at its fastest
+   towards and away. */
 static int self_test(const char *report_path, const char *picture_path)
 {
     make_sound();
     ui.cues = A3_HEAD_ALL;
+    ui.music = 1;
     setup_mixer();
     ctx.listener.gain = 0.1f; /* quietly: it really plays */
     FILE *report = fopen(report_path, "w");
@@ -465,6 +522,7 @@ static int self_test(const char *report_path, const char *picture_path)
         orbit_angle += 0.04f; /* 4 radians a second: up to 24 m/s */
         ui.source = orbit_at(orbit_angle);
         ui.velocity = a3_vec3_make(4.0f * ORBIT_X * cosf(orbit_angle), 0.0f, 4.0f * ORBIT_Z * sinf(orbit_angle));
+        ui.occlusion = step < 75 ? 0.0f : 0.5f;
         publish(&ui);
         moving.position = ui.source;
         moving.velocity = ui.velocity;

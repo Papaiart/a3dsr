@@ -4,7 +4,7 @@ Tervdokumentum, 2026-12-06. Az A3DSR egy hordozható C99 szoftveres 3D hangmotor
 szellem, csak képpontok helyett hangmintákat számol. Ez a jegyzet rögzíti, mit akarunk, mit nem, milyen sorrendben
 épül fel, és hogyan ellenőrizzük.
 
-Állapot: az **1–3. mérföldkő kész** (lásd a végén).
+Állapot: az **1–4. mérföldkő kész** (lásd a végén).
 
 ---
 
@@ -217,7 +217,7 @@ Az OpenAL „clamped” modelljei, `d` a [ref, max] tartományba szorítva:
 | 1 | CMake-projekt, mag (`a3dsr.h/.c`), WAV betöltő és író, mono források távolság szerinti csillapítással és equal-power pánozással, rámpázott erősítés, sztereó `float`/`int16` kimenet; kézzel számolt tesztek; `flyby` példa WAV-kimenettel | **kész** |
 | 2 | ITD/ILD és fejárnyék-szűrő, forrássugár szerint szűkülő irány; Win32 demo waveOut-tal | **kész** |
 | 3 | Fixpontos lejátszási pozíció, újramintavételezés (eltérő frekvenciájú pufferek, `pitch`), Doppler; hármas pufferelt paraméter-pillanatkép | **kész** |
-| 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | |
+| 4 | Elzárás és aluláteresztő, légköri csillapítás; sztereó és nem térbeli források | **kész** |
 | 5 | Visszhang-busz: korai visszaverődések és egyszerű utózengés, hívó által adott memóriával | |
 | 6 | Hangkorlát és prioritások, virtuális hangok | |
 | 7 | Mérés és optimalizálás (változatok, SIMD-mentes gyors utak), README teljesítményoldallal; WASAPI példa; több szálon keverés bájtra azonos kimenettel | |
@@ -356,3 +356,77 @@ esik a hangmagasság. A Win32 demo a saját hármas puffere helyett a `a3dsr_sna
 Dopplert, a fel/le nyíl a keringés sebességét állítja, a pálya ellipszis (6 × 2,5 m), hogy a hang közeledjen és
 távolodjon; a forrás sebessége az ablak utolsó néhány képkockájának elmozdulásából jön, így a gyorsan húzott hang
 is elcsúszik.
+
+## A 4. mérföldkő részletei
+
+Ami a tervhez képest változott, és miért:
+
+- **Az elzárást nem határfrekvenciával, hanem az 5 kHz-en megmaradó erősítéssel adjuk meg**, mint az OpenAL EFX
+  (`A3_HF_REFERENCE`). Így az elzárás és a levegő egyszerűen összeszorzódik (két külön szűrő helyett egy), és ahol
+  minden magas megmarad (1), ott az együttható pontosan 1, a szűrő nem fut – nincs ugrás 0 és a legkisebb elzárás
+  között.
+- **Az elzárás decibelben skálázódik:** az `occlusion` ∈ [0, 1] a kontextus két számát (`occlusion_gain`, alapból
+  0,5 = −6 dB; `occlusion_hf`, alapból 0,1 = −20 dB 5 kHz-en) hatványozza, így 0,5-ös elzárás a decibelek fele.
+- **A „nem térbeli” forrás a hallgatóhoz rögzített (`relative`) forrás**, mint az OpenAL `AL_SOURCE_RELATIVE`:
+  (0, 0, 0)-ban középen, teljes erősítéssel szól, (1, 0, 0)-ban mindig jobbról, akárhová néz a hallgató. A hallgató
+  saját helye, iránya és sebessége nem számít, az erősítése és a feje igen. Külön „nem térbeli” kapcsoló nem kell.
+- **A sztereó puffer nem térbeli abban az értelemben, hogy nem pánozzuk és nincs fejmodellje**: a bal csatorna
+  balra, a jobb jobbra megy, a távolság, az elzárás, a levegő, a `pitch` és a Doppler viszont hat rá. Egy
+  sztereó hangot két virtuális forrásként elhelyezni (mint az OpenAL Soft ±30°-ban) nem kell zenéhez és
+  UI-hangokhoz, ezekre készült.
+- **A WAV-betöltő sztereóban is ad kész `a3_buffer`-t** (eddig csak monóban), a `channels` mezővel.
+
+A modell:
+
+- **A szűrő:** `y = a x + (1 − a) y1`, egypólusú aluláteresztő, DC-n az erősítése mindig 1. Az `a` együttható abból
+  jön, hogy |H(w)| = g legyen az 5 kHz-es w-n (ha a Nyquist alacsonyabb, ott): b = 1 − a-ra b² − 2cb + 1 = 0,
+  c = (1 − g² cos w) / (1 − g²), b = 1 / (c + √(c² − 1)) – így g → 1 felé sem veszít pontosságot. 20 kHz-en (w = π/2)
+  g² = 0,2 pontosan a = 0,5-öt ad, ezért a tesztek ott futnak. g legalább `A3_MIN_HF_GAIN` (0,01, −40 dB), hogy a
+  szűrő soha ne fagyjon be egy állandó értéken (a = 0 egyenáramot tartana).
+- **A g:** `occlusion_hf ^ occlusion · air_hf_per_metre ^ d`, d a távolság legfeljebb `max_distance`-ig (ahol a
+  távolság szerinti halkulás is megáll). `air_hf_per_metre` alapból 1 (nincs), az OpenAL-é 0,994.
+- **Az együttható is rámpázik** (`A3_PARAM_LOWPASS`), lineárisan, mint az erősítés. Ezért egy új paraméter, nem kell
+  külön rámpa-logika.
+- **Bekapcsolás:** ha a szűrő eddig nem futott (az aktuális együttható pontosan 1) és most bezár, az első hallott
+  frame-ből indul (`prime`): mintha nyitva futott volna, ahol a kimenete a bemenet. Csendből indítva egy hang
+  közepén kattanna. Egy most induló hang viszont csendből indul, mert előtte valóban csend volt. A fejárnyék-szűrő
+  bekapcsolása nem nullázza az aluláteresztőt.
+- **Kikapcsolás:** a nyitó rámpa végéig fut, utána nem. `a = 1`-nél `a x + (1 − a) y1` pontosan x (ezért ez a
+  forma és nem `y1 + a (x − y1)`), így mindegy, hogy a blokk melyik frame-jén nyílt ki: a darabolás-függetlenség
+  megmarad.
+- **Változatok:** az általános úton hangonként tíz ciklusváltozat van: mono (ITD × árnyék × aluláteresztő, 8) és
+  sztereó (aluláteresztővel vagy anélkül, 2). Fejmodell nélküli monóban a két fül ugyanazt hallja, ezért egyetlen
+  szűrő fut (és mindkét állapotba ír, hogy a fejmodell bekapcsolásakor folytatódjon). Az egyszerű, mintát másoló
+  út csak akkor fut, ha a szűrő nyitva van; sztereóban is van egyszerű út.
+- **A vége:** egyszeri hangnál a szűrőnek nincs farka (a fejmodellé marad): a lecsengés a hang végén levágódik,
+  ami egy amúgy is elhalkuló hang végén nem hallatszik.
+- Bekapcsolt új funkció nélkül a kimenet bájtra ugyanaz, mint a 3. mérföldkőben: a `bench` három régi
+  ellenőrzőösszege nem változott.
+
+Tesztek (`test_filter`, 50 ellenőrzés; `test_stereo`, 26): az együttható 20 kHz-en (0,5 és √3 − 1), a Nyquistnél
+(10 és 8 kHz), 48 kHz-en visszamérve a frekvenciaválaszból; a forrás 5 kHz-es erősítése (elzárás, levegő,
+`max_distance`, relatív forrás, alsó korlát); a szűrő válasza csendből egy Nyquist-hangra (8192, −4096, 6144, −5120,
+…, a harmadához tart) és egy állandóra (DC-n 1); ugyanez levegővel és relatív forrással; az elzárás saját
+erősítése; bezárás 4 frame-es rámpán egy hang közepén (16384, −8192, 7168, −4608, 5888, …), kinyitás (8212, utána
+bájtra a régi hang, float-ban is), újra bezárás, rámpa nélkül; fejmodellel a két fül külön szűrője (szemből és
+oldalról, 2 frame-es ITD-vel); a fejárnyék bekapcsolása futó szűrő mellett; bájtra azonos kimenet bármilyen
+darabolásnál. Sztereóban: bitre visszajövő csatornák, nincs pánozás és fejmodell, távolság, fél és dupla
+sebesség, 24 kHz, ismétlés és egyszeri vég mindkét úton, sebességváltás vissza az egyszerű útra, erősítés-rámpa,
+csatornánként külön szűrő, WAV-ból betöltve; a relatív forrás a hallgatóval mozog, a hallgató sebessége nem
+számít (a keverésben sem), a fejmodell a hallgató körül számol.
+
+Szándékos hibák (28): mindet elkapják, egy kivétellel, amely ezeken az értékeken egyenértékű: a szűrő
+`y1 + a (x − y1)` alakban (csak kerekítésben tér el, a teszt értékei pontosak mindkét alakban). Öt hiba elsőre
+túlélte, ezekre utólag került teszt: egy közös szűrő fejmodellel (szemből a két fül ugyanazt hallja, oldalról
+nem), a sztereó erősítés-rámpa az egyszerű úton, a keverés Dopplere a világbeli hallgatóval, a fejárnyék
+bekapcsolása, amely az aluláteresztőt is nullázza.
+
+Mérés (`bench`, 64 mozgó forrás, hangonként egy másodpercnyi hangra): pánozva ~74 µs, Dopplerrel ~275 µs,
+mozgó falak mögött (a szűrő fut és rámpázik) ~280 µs (~36 hang egy mag 1%-ából), fejmodellel ~450 µs, álló
+relatív sztereó forrás ~72 µs. Az elzárt hang most az általános úton megy, akkor is, ha 1-es sebességgel szól:
+egy szűrős egyszerű út a 7. mérföldkő dolga.
+
+Példák: a `flyby` `-wall` kapcsolója egy 10 m-es falat tesz a pálya közepére (2 m-en át fokozatosan): ahol a
+leghangosabb lenne, ott tompa és feleakkora. A Win32 demóban W falat tesz a hang és a hallgató közé (0 / 0,5 / 1),
+M egy relatív sztereó zenét kapcsol, amely forduláskor is a fejben marad; a szöveg mutatja, mennyi marad az
+erősítésből és az 5 kHz-es magasakból.

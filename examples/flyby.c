@@ -5,14 +5,15 @@
 /*
  * A sound flying past the listener, rendered to a WAV file.
  *
- *   a3dsr_flyby [-head] [-speed <m/s>] <output.wav> [sound.wav]
+ *   a3dsr_flyby [-head] [-speed <m/s>] [-wall] <output.wav> [sound.wav]
  *
  * The source passes from 30 m on the left to 30 m on the right, 2 m in front of the listener, at 7.5 m/s (8
  * seconds) or the speed given, with its velocity set, so its pitch drops as it goes by (Doppler): at 30 m/s, by
  * about a sixth. Like a game, it moves the source every 10 ms and mixes 10 ms of sound at a time, at 48 kHz. The
  * sound is a generated engine-like buzz, or any WAV file (loaded as mono, looped, resampled from its own rate).
  * With -head it is placed by the head cues (interaural delay and head shadow) instead of panning: listen with
- * headphones.
+ * headphones. With -wall it passes behind a 10 m wall in the middle (occlusion 1, fading in and out over 2 m at
+ * either end), so it goes dull and quieter right where it would be loudest.
  */
 #include "a3dsr.h"
 #include "a3dsr_wav.h"
@@ -73,11 +74,13 @@ static int write_file(const char *path, const int16_t *samples, uint32_t frames)
 
 int main(int argc, char **argv)
 {
-    int head = 0;
+    int head = 0, wall = 0;
     float speed = 7.5f;
     while (argc > 1 && argv[1][0] == '-') {
         if (strcmp(argv[1], "-head") == 0) {
             head = 1;
+        } else if (strcmp(argv[1], "-wall") == 0) {
+            wall = 1;
         } else if (strcmp(argv[1], "-speed") == 0 && argc > 2) {
             speed = (float)atof(argv[2]);
             argc--;
@@ -89,7 +92,7 @@ int main(int argc, char **argv)
         argv++;
     }
     if (argc < 2 || !(speed >= PASS / MAX_SECONDS)) {
-        printf("usage: a3dsr_flyby [-head] [-speed <m/s, at least %.2f>] <output.wav> [sound.wav]\n",
+        printf("usage: a3dsr_flyby [-head] [-speed <m/s, at least %.2f>] [-wall] <output.wav> [sound.wav]\n",
                PASS / MAX_SECONDS);
         return 1;
     }
@@ -126,7 +129,9 @@ int main(int argc, char **argv)
 
     float pitch[8];
     for (int done = 0; done < frames; done += STEP) {
-        source->position = a3_vec3_make(-PASS / 2.0f + speed * (float)done / (float)RATE, 0.0f, -2.0f);
+        float x = -PASS / 2.0f + speed * (float)done / (float)RATE;
+        source->position = a3_vec3_make(x, 0.0f, -2.0f);
+        if (wall) source->occlusion = fminf(fmaxf((7.0f - fabsf(x)) / 2.0f, 0.0f), 1.0f); /* the wall: -5 to 5 m */
         a3_mix_s16(&ctx, output + done * 2, STEP);
         pitch[done * 8 / frames] = (float)voices[0].step_target / 4294967296.0f * (float)RATE / (float)sound.sample_rate;
     }
