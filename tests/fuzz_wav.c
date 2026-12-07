@@ -1,6 +1,6 @@
 /*
  * A3DSR audio engine
- * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
  * Fuzzing the WAV loader: whatever the bytes, a3_wav_load must not read outside them, must not crash or leak, and

@@ -1,6 +1,6 @@
 /*
  * A3DSR audio engine
- * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
  * How long mixing takes: 64 looping sources moving around the listener, 60 seconds of 48 kHz stereo mixed in

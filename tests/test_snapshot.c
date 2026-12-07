@@ -1,6 +1,6 @@
 /*
  * A3DSR audio engine
- * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
  * Tests for the triple buffer that hands snapshots of the sound parameters to the audio thread: which slot each

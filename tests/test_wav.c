@@ -1,6 +1,6 @@
 /*
  * A3DSR audio engine
- * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
  * Tests for the WAV loader and header writer: files put together byte by byte in every sample format it reads,

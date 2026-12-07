@@ -1,6 +1,6 @@
 /*
  * A3DSR audio engine
- * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: BSD-2-Clause (see LICENSE)
+ * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
  * Tests for the mixer: one source's samples through distance and panning into float and 16-bit output, sums of

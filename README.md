@@ -240,4 +240,18 @@ libFuzzer.
 
 ## License
 
-BSD 2-Clause, see [LICENSE](LICENSE).
+A3DSR is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE): personal projects,
+study, research, hobby and amateur work, and use by charities, schools, public research and government
+institutions. Any commercial use, such as a game or app that is sold or earns money, the firmware of a device that
+is sold, or paid work for a client, needs a commercial license: see [COMMERCIAL.md](COMMERCIAL.md).
+
+With every copy you pass on, keep the copyright notice in the sources, and include the license (or its URL) and
+this line:
+
+```
+Required Notice: Copyright (c) 2026 PapaiArt (https://github.com/Papaiart)
+```
+
+Earlier versions were released under the BSD 2-Clause License: everything up to and including commit `c884402`
+(version 0.8 included). Copies received under that license keep it; everything after that commit is under the
+terms above.
