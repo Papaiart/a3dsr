@@ -11,6 +11,9 @@ library, so it can run straight from an audio callback, on a PC, in a browser or
 
 Status: version 0.8, the eighth milestone of [the plan](docs/plan.md) (in Hungarian).
 
+The [programmer's manual](docs/manual/a3dsr_manual.pdf) (PDF, 45 pages) explains every feature, with examples that
+are compiled and run, and plots made from what the mixer itself wrote.
+
 ## Features
 
 - Mono and stereo 16-bit sources mixed into interleaved stereo, as `float` (unclipped) or `int16` (rounded and
