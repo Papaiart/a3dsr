@@ -94,7 +94,9 @@
 #include <stdint.h>
 
 #define A3_BLOCK_FRAMES 256 /* frames mixed at a time into the context's accumulator */
-#define A3_MAX_DELAY_FRAMES 64 /* the longest interaural delay: 31.5 frames at 48 kHz with the default head */
+/* The longest interaural delay: 31.5 frames at 48 kHz with the default head, so a source at the side gets less
+   than Woodworth's formula only above about 97 kHz (or with a head over about 18 cm in radius at 48 kHz). */
+#define A3_MAX_DELAY_FRAMES 64
 /* A non-looping source with head cues finishes this many frames after its last one, so the delayed ear and the
    filters play out. */
 #define A3_HEAD_TAIL_FRAMES (A3_MAX_DELAY_FRAMES + 2)
@@ -169,7 +171,8 @@ typedef struct {
        listener's own position, orientation and velocity do not count (its gain and head do). */
     uint8_t relative;
     /* 0 = stopped. Any other value plays the buffer; changing it to another non-zero value (add one) starts it
-       again from the first frame. */
+       again from the first frame. Both happen at once, without a ramp: a sound stopped in the middle, or a buffer
+       that does not begin at 0, clicks. To stop quietly, set gain to 0, mix at least ramp_frames, then stop. */
     uint32_t play_count;
 } a3_source;
 
@@ -370,11 +373,12 @@ float a3_source_hf_gain(const a3_context *ctx, const a3_source *source);
 float a3_lowpass_coefficient(uint32_t sample_rate, float hf_gain);
 
 /* How many floats of memory a reverb needs at a sample rate for a room size: 1 is Freeverb's room (combs of 25 to
-   37 ms, reflections up to 31.3 ms); 2 is twice as large. About 29 000 floats (117 KB) at 48 kHz for a room of 1. */
+   37 ms, reflections up to 31.3 ms); 2 is twice as large. About 29 000 floats (117 KB) at 48 kHz for a room of 1.
+   0 for a sample rate of 0 or a room not in (0, 64]. */
 size_t a3_reverb_memory(uint32_t sample_rate, float room);
 
 /* Sets up a reverb in the caller's memory (floats long, zeroed here) with the default settings. Returns 1, or 0 if
-   the memory is too small or the rate or room is not above 0. */
+   the memory is too small, the rate is 0 or the room is not in (0, 64]. */
 int a3_reverb_init(a3_reverb *reverb, uint32_t sample_rate, float room, float *memory, size_t floats);
 
 /* Silences the reverb: empties its lines, so nothing more is heard of what went in before. */

@@ -316,6 +316,14 @@ static void test_header(const char *folder)
     }; /* 44100 = 0xAC44; 44100 * 4 = 176400 = 0x2B110; 3 frames * 4 bytes = 12; 36 + 12 = 48 */
     CHECK(memcmp(header, expected, 44) == 0, "the header bytes");
 
+    /* More than a WAV file can describe: the sizes stop at the last whole frame under 4 GiB, without wrapping. */
+    uint8_t big[44];
+    a3_wav_header(big, 2, 48000, 0xFFFFFFFFu);
+    uint32_t big_data = (uint32_t)big[40] | (uint32_t)big[41] << 8 | (uint32_t)big[42] << 16 | (uint32_t)big[43] << 24;
+    uint32_t big_riff = (uint32_t)big[4] | (uint32_t)big[5] << 8 | (uint32_t)big[6] << 16 | (uint32_t)big[7] << 24;
+    CHECK(big_data == (0xFFFFFFFFu - 36u) / 4u * 4u && big_riff == big_data + 36u,
+          "over 4 GiB: data %u, RIFF %u", big_data, big_riff);
+
     /* Written and read back. */
     static const int16_t samples[6] = { 0, -1, 32767, -32768, 1234, -4321 };
     file_size = 0;

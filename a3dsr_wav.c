@@ -93,6 +93,7 @@ int a3_wav_load(a3_wav *wav, const void *data, size_t size, int flags)
     if (sample_rate == 0) return fail(wav, "the sample rate is 0");
 
     int out_channels = (flags & A3_WAV_MONO) ? 1 : channels;
+    if (data_size / block_align > ((size_t)1 << 31)) return fail(wav, "more than 2^31 frames");
     uint32_t frames = (uint32_t)(data_size / block_align);
     int16_t *out = NULL;
     if (frames > 0) {
@@ -136,7 +137,10 @@ void a3_wav_free(a3_wav *wav)
 
 void a3_wav_header(uint8_t header[44], int channels, uint32_t sample_rate, uint32_t frame_count)
 {
-    uint32_t block_align = (uint32_t)channels * 2, data_size = frame_count * block_align;
+    uint32_t block_align = (uint32_t)channels * 2;
+    /* a WAV file describes at most 4 GiB: past that the sizes stop at the last whole frame that fits */
+    uint64_t bytes = (uint64_t)frame_count * block_align, most = (0xFFFFFFFFu - 36u) / block_align * block_align;
+    uint32_t data_size = (uint32_t)(bytes < most ? bytes : most);
     memcpy(header, "RIFF", 4);
     write32(header + 4, 36 + data_size);
     memcpy(header + 8, "WAVEfmt ", 8);

@@ -34,12 +34,14 @@ typedef struct {
     const char *error;    /* why loading failed; NULL on success */
 } a3_wav;
 
-/* Returns 1 and fills wav, or 0 with wav->error set and nothing allocated. */
+/* Returns 1 and fills wav, or 0 with wav->error set and nothing allocated. A file of more than 2^31 frames (the
+   most an a3_buffer holds) is refused. */
 int a3_wav_load(a3_wav *wav, const void *data, size_t size, int flags);
 void a3_wav_free(a3_wav *wav);
 
 /* Writes the 44-byte header of a 16-bit PCM WAV file with frame_count frames into header; the samples follow it,
-   little-endian. */
+   little-endian. A WAV file can describe at most 4 GiB of samples: for more, the sizes written stop at the last
+   whole frame that fits, so readers see the file up to there. */
 void a3_wav_header(uint8_t header[44], int channels, uint32_t sample_rate, uint32_t frame_count);
 
 #endif
