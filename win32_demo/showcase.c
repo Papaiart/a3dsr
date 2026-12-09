@@ -56,7 +56,7 @@
 #include "p3dsr.h"
 #include "r3dsr.h"
 #include "r3dsr_particles.h"
-#include "r3dsr_ui.h"
+#include "ui3dsr_r3dsr.h"
 #include "r3dsr_bmp.h"
 
 #include <math.h>
@@ -1514,7 +1514,7 @@ static uint8_t *stencil_buffer;
 static r3_clip_vertex *scratch;
 static const int scratch_capacity = 16384;
 static r3_context ctx;
-static r3_ui ui;
+static ui3 ui;
 static float fov = 65.0f * PI / 180.0f;
 static struct { p3_vec3 eye; float yaw, pitch; } camera;
 static p3_vec3 listener_velocity, last_eye;
@@ -1532,7 +1532,7 @@ static void set_resolution(int index)
     stencil_buffer = (uint8_t *)malloc((size_t)width * height);
     r3_init(&ctx, width, height, color_buffer, depth_buffer, stencil_buffer, scratch, scratch_capacity);
     int scale = height / 300;
-    r3_ui_init(&ui, &ctx, scale < 1 ? 1 : scale);
+    ui3_init_r3dsr(&ui, &ctx, scale < 1 ? 1 : scale);
     ui.safe_percent = 1;        /* the HUD near the edges: this is a window, not a TV */
     ui.style.animations = 1;    /* widgets fade as the mouse goes over them, notices slide in */
 }
@@ -2171,7 +2171,7 @@ static void tour_camera(float t, float dt)
     camera_look_at(eye, look);
 }
 
-/* a notice for every setting that changed, by key or in the panels (call it before r3_ui_begin) */
+/* a notice for every setting that changed, by key or in the panels (call it before ui3_begin) */
 static void notify_changes(void)
 {
     static int last[9], known;
@@ -2181,10 +2181,10 @@ static void notify_changes(void)
                                           "Menu sounds" };
     for (int i = 0; i < 9 && known; i++) {
         if (now[i] == last[i]) continue;
-        if (i == 0) r3_ui_notify(&ui, now[i] ? "Headphones: head cues" : "Speakers: panning");
-        else if (i == 6 && voice_limits[now[i]]) r3_ui_notify(&ui, "Voice limit: %d", voice_limits[now[i]]);
-        else if (i == 6) r3_ui_notify(&ui, "No voice limit");
-        else r3_ui_notify(&ui, "%s: %s", names[i], now[i] ? "on" : "off");
+        if (i == 0) ui3_notify(&ui, now[i] ? "Headphones: head cues" : "Speakers: panning");
+        else if (i == 6 && voice_limits[now[i]]) ui3_notify(&ui, "Voice limit: %d", voice_limits[now[i]]);
+        else if (i == 6) ui3_notify(&ui, "No voice limit");
+        else ui3_notify(&ui, "%s: %s", names[i], now[i] ? "on" : "off");
     }
     memcpy(last, now, sizeof last);
     known = 1;
@@ -2199,10 +2199,10 @@ static void menu_sounds(float dt)
     menu_quiet = p3_maxf(menu_quiet - dt, 0.0f);
     if (!settings.menu_sounds) return;
     int which = -1;
-    if (r3_ui_event_count(&ui, R3_UI_EVENT_BACK)) which = UI_BACK;
-    else if (r3_ui_event_count(&ui, R3_UI_EVENT_BLOCKED)) which = UI_KNOCK;
-    else if (r3_ui_event_count(&ui, R3_UI_EVENT_PRESS) || r3_ui_event_count(&ui, R3_UI_EVENT_CHANGE)) which = UI_CLICK;
-    else if (r3_ui_event_count(&ui, R3_UI_EVENT_HOVER) || r3_ui_event_count(&ui, R3_UI_EVENT_FOCUS)) which = UI_TICK;
+    if (ui3_event_count(&ui, UI3_EVENT_BACK)) which = UI_BACK;
+    else if (ui3_event_count(&ui, UI3_EVENT_BLOCKED)) which = UI_KNOCK;
+    else if (ui3_event_count(&ui, UI3_EVENT_PRESS) || ui3_event_count(&ui, UI3_EVENT_CHANGE)) which = UI_CLICK;
+    else if (ui3_event_count(&ui, UI3_EVENT_HOVER) || ui3_event_count(&ui, UI3_EVENT_FOCUS)) which = UI_TICK;
     if (which < 0 || ((which == UI_TICK || which == UI_CLICK) && menu_quiet > 0.0f)) return;
     static int next;
     a3_source *src = &sound.sources[SRC_UI + next];
@@ -2223,16 +2223,16 @@ static void tour_overlay(float t, float dt)
     draw_meters(8 * s, height - bar + 6 * s, 120 * s);
     draw_voice_strip(8 * s, height - bar + 18 * s);
 
-    r3_ui_input none;
+    ui3_input none;
     memset(&none, 0, sizeof none);
     none.pointer_x = none.pointer_y = -1;
     none.dt = dt;
     int scale = ui.scale;
     notify_changes();
-    r3_ui_begin(&ui, &none);
+    ui3_begin(&ui, &none);
     int playing, virtual_count, active;
     voice_counts(&playing, &virtual_count, &active);
-    r3_ui_text(&ui, 136 * s, height - bar + 5 * s, r3_rgb565(200, 205, 215), "%d heard, %d virtual  %s%s", playing,
+    ui3_text(&ui, 136 * s, height - bar + 5 * s, r3_rgb565(200, 205, 215), "%d heard, %d virtual  %s%s", playing,
                virtual_count, settings.headphones ? "headphones" : "speakers", hall_presence > 0.5f ? "  in the hall" : "");
     for (int i = 0; i < TOUR_CAPTIONS; i++) {
         const tour_caption *c = &tour_captions[i];
@@ -2240,19 +2240,19 @@ static void tour_overlay(float t, float dt)
         float typed = 30.0f * p3_minf(t - c->begin, c->end - t);
         int big = height / 110 > 1 ? height / 110 : 1, fine = height / 240 > 1 ? height / 240 : 1;
         ui.scale = fine;
-        int line_h = r3_ui_line_height(&ui);
+        int line_h = ui3_line_height(&ui);
         ui.scale = big;
-        int x = width / 16, title_h = r3_ui_line_height(&ui);
+        int x = width / 16, title_h = ui3_line_height(&ui);
         int y = height - bar - height / 20 - title_h - line_h - 3 * fine;
         int n = (int)p3_minf(typed, (float)strlen(c->title));
-        r3_ui_text(&ui, x, y, r3_rgb565(255, 255, 255), "%.*s", n, c->title);
+        ui3_text(&ui, x, y, r3_rgb565(255, 255, 255), "%.*s", n, c->title);
         n = (int)p3_minf(p3_maxf(typed - 4.0f, 0.0f), (float)strlen(c->subtitle));
         ui.scale = fine;
-        r3_ui_text(&ui, x + fine, y + title_h + 3 * fine, r3_rgb565(215, 222, 235), "%.*s", n, c->subtitle);
+        ui3_text(&ui, x + fine, y + title_h + 3 * fine, r3_rgb565(215, 222, 235), "%.*s", n, c->subtitle);
     }
     ui.scale = scale;
-    r3_ui_notices(&ui, R3_UI_TOP_CENTER, 0, bar + 4 * s, 130 * s); /* under the black bar */
-    r3_ui_end(&ui);
+    ui3_notices(&ui, UI3_TOP_CENTER, 0, bar + 4 * s, 130 * s); /* under the black bar */
+    ui3_end(&ui);
     float black = p3_maxf(1.0f - between(t, 0.0f, 1.4f), between(t, TOUR_LENGTH - 1.8f, TOUR_LENGTH - 0.2f));
     if (black > 0.0f) r3_fill_rect(&ctx, 0, 0, width, height, 0, (uint8_t)(255.0f * black));
 }
@@ -2263,7 +2263,7 @@ static void tour_overlay(float t, float dt)
 
 static HWND window;
 static int running = 1;
-static r3_ui_input ui_input;
+static ui3_input ui_input;
 static int mouse_x = -1, mouse_y = -1, mouse_down, looking, click_pending;
 static POINT look_last;
 static float look_dx, look_dy, wheel;
@@ -2366,7 +2366,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         int repeat = (lp >> 30) & 1;
         if (wp < 256) key_held[wp] = 1;
         if (repeat) break;
-        if (wp == VK_RETURN) ui_input.pressed |= R3_UI_NAV_CONFIRM; /* the arrows drive the car */
+        if (wp == VK_RETURN) ui_input.pressed |= UI3_NAV_CONFIRM; /* the arrows drive the car */
         if (tour.active && wp != VK_ESCAPE && wp != 'P' && wp != 'T' && !(wp >= '1' && wp <= '6') && wp != 'L' && wp != 'G' &&
             wp != 'M')
             tour_stop(); /* yours now */
@@ -2505,8 +2505,8 @@ static void drag(float dt)
 /* the HUD's icons, 8 x 8: a body and a loudspeaker */
 static uint16_t icon_texels[16 * 8];
 static uint8_t icon_alpha[16 * 8];
-static r3_texture icon_texture;
-static const r3_ui_picture body_icon = { &icon_texture, 0, 0, 8, 8 }, voice_icon = { &icon_texture, 8, 0, 8, 8 };
+static ui3_texture icon_texture; /* the UI's kind of texture */
+static const ui3_picture body_icon = { &icon_texture, 0, 0, 8, 8 }, voice_icon = { &icon_texture, 8, 0, 8, 8 };
 
 static void make_icons(void)
 {
@@ -2526,59 +2526,59 @@ static void make_icons(void)
 
 static void draw_ui(double render_ms, double fps, float dt)
 {
-    r3_ui_input in = ui_input;
+    ui3_input in = ui_input;
     in.pointer_x = looking ? -1 : mouse_x;
     in.pointer_y = looking ? -1 : mouse_y;
     in.pointer_down = mouse_down && !held;
-    in.held = key_held[VK_RETURN] ? R3_UI_NAV_CONFIRM : 0;
+    in.held = key_held[VK_RETURN] ? UI3_NAV_CONFIRM : 0;
     in.dt = dt;
     memset(&ui_input, 0, sizeof ui_input);
     if (!icon_texture.texels) make_icons();
     notify_changes();
-    r3_ui_begin(&ui, &in);
-    int s = ui.scale, line = r3_ui_line_height(&ui), margin = 4 * s, panel_width = 160 * s;
+    ui3_begin(&ui, &in);
+    int s = ui.scale, line = ui3_line_height(&ui), margin = 4 * s, panel_width = 160 * s;
     int playing, virtual_count, active;
     voice_counts(&playing, &virtual_count, &active);
     if (settings.show_panel) {
         char label[64];
-        r3_ui_panel_begin(&ui, "A3DSR showcase", margin, margin, panel_width, 0);
-        r3_ui_label(&ui, "%.0f fps, draw %.1f ms", fps, render_ms);
-        r3_ui_label(&ui, "%s, %.0f ms buffer", output_name, latency_ms);
-        r3_ui_label(&ui, "voices: %d heard, %d virtual", playing, virtual_count);
-        r3_ui_label(&ui, "listener: %s", hall_presence > 0.5f ? "in the hall" : "outside");
-        r3_ui_label(&ui, "reverb %.1f s", 0.7f + 2.5f * hall_presence);
-        if (car) r3_ui_label(&ui, "car %.0f km/h, engine x%.2f", fabsf(p3_vehicle_speed(car)) * 3.6f, sound.sources[SRC_ENGINE].pitch);
-        r3_ui_checkbox(&ui, "Headphones (1)", &settings.headphones);
-        r3_ui_checkbox(&ui, "Doppler (2)", &settings.doppler);
-        r3_ui_checkbox(&ui, "Occlusion (3)", &settings.occlusion);
-        r3_ui_checkbox(&ui, "Reverb (4)", &settings.reverb);
-        r3_ui_checkbox(&ui, "Air absorption (5)", &settings.air);
-        r3_ui_checkbox(&ui, "Radio (6)", &settings.radio);
-        r3_ui_checkbox(&ui, "Sound markers (G)", &settings.markers);
-        r3_ui_checkbox(&ui, "Menu sounds (M)", &settings.menu_sounds);
+        ui3_panel_begin(&ui, "A3DSR showcase", margin, margin, panel_width, 0);
+        ui3_label(&ui, "%.0f fps, draw %.1f ms", fps, render_ms);
+        ui3_label(&ui, "%s, %.0f ms buffer", output_name, latency_ms);
+        ui3_label(&ui, "voices: %d heard, %d virtual", playing, virtual_count);
+        ui3_label(&ui, "listener: %s", hall_presence > 0.5f ? "in the hall" : "outside");
+        ui3_label(&ui, "reverb %.1f s", 0.7f + 2.5f * hall_presence);
+        if (car) ui3_label(&ui, "car %.0f km/h, engine x%.2f", fabsf(p3_vehicle_speed(car)) * 3.6f, sound.sources[SRC_ENGINE].pitch);
+        ui3_checkbox(&ui, "Headphones (1)", &settings.headphones);
+        ui3_checkbox(&ui, "Doppler (2)", &settings.doppler);
+        ui3_checkbox(&ui, "Occlusion (3)", &settings.occlusion);
+        ui3_checkbox(&ui, "Reverb (4)", &settings.reverb);
+        ui3_checkbox(&ui, "Air absorption (5)", &settings.air);
+        ui3_checkbox(&ui, "Radio (6)", &settings.radio);
+        ui3_checkbox(&ui, "Sound markers (G)", &settings.markers);
+        ui3_checkbox(&ui, "Menu sounds (M)", &settings.menu_sounds);
         snprintf(label, sizeof label, voice_limits[settings.limit] ? "Voice limit %d (L)" : "No voice limit (L)",
                  voice_limits[settings.limit]);
-        if (r3_ui_button(&ui, label)) cycle_limit();
-        r3_ui_slider(&ui, "Volume", &settings.volume, 0.0f, 1.5f);
+        if (ui3_button(&ui, label)) cycle_limit();
+        ui3_slider(&ui, "Volume", &settings.volume, 0.0f, 1.5f);
         panel_bottom[0] = ui.cursor_y + 4 * s;
-        r3_ui_panel_end(&ui);
+        ui3_panel_end(&ui);
 
-        r3_ui_panel_begin(&ui, "World", width - margin - panel_width, margin, panel_width, 0);
-        if (r3_ui_button(&ui, "Shoot a ball (Space)")) shoot();
-        if (r3_ui_button(&ui, "Rain of 40 (R)")) rain();
-        if (r3_ui_button(&ui, "Swing the ball (B)")) swing_ball();
-        r3_ui_checkbox(&ui, "Car autopilot (C)", &settings.autopilot);
-        r3_ui_checkbox(&ui, "Follow the car (F)", &settings.follow);
-        r3_ui_checkbox(&ui, "Shadows", &settings.shadows);
-        r3_ui_checkbox(&ui, "VSync", &settings.vsync);
-        r3_ui_checkbox(&ui, "Paused (P)", &settings.paused);
-        if (r3_ui_button(&ui, "Resolution +")) pending_resolution = resolution + 1;
-        if (r3_ui_button(&ui, "Resolution -")) pending_resolution = resolution - 1;
-        if (r3_ui_button(&ui, "Tour (T)")) tour_start();
-        if (r3_ui_button(&ui, "Reset (X)")) reset_world();
-        if (r3_ui_button(&ui, "Quit")) running = 0;
+        ui3_panel_begin(&ui, "World", width - margin - panel_width, margin, panel_width, 0);
+        if (ui3_button(&ui, "Shoot a ball (Space)")) shoot();
+        if (ui3_button(&ui, "Rain of 40 (R)")) rain();
+        if (ui3_button(&ui, "Swing the ball (B)")) swing_ball();
+        ui3_checkbox(&ui, "Car autopilot (C)", &settings.autopilot);
+        ui3_checkbox(&ui, "Follow the car (F)", &settings.follow);
+        ui3_checkbox(&ui, "Shadows", &settings.shadows);
+        ui3_checkbox(&ui, "VSync", &settings.vsync);
+        ui3_checkbox(&ui, "Paused (P)", &settings.paused);
+        if (ui3_button(&ui, "Resolution +")) pending_resolution = resolution + 1;
+        if (ui3_button(&ui, "Resolution -")) pending_resolution = resolution - 1;
+        if (ui3_button(&ui, "Tour (T)")) tour_start();
+        if (ui3_button(&ui, "Reset (X)")) reset_world();
+        if (ui3_button(&ui, "Quit")) running = 0;
         panel_bottom[1] = ui.cursor_y + 4 * s;
-        r3_ui_panel_end(&ui);
+        ui3_panel_end(&ui);
     }
     int radar = 90 * s;
     draw_radar(width - radar - margin, height - radar - line - 8 * s, radar);
@@ -2592,25 +2592,25 @@ static void draw_ui(double render_ms, double fps, float dt)
         p3_body *b = p3_world_body(world, i);
         bodies += b && b->type == P3_DYNAMIC;
     }
-    r3_ui_anchor(&ui, R3_UI_TOP_CENTER, hud_w, line + 8 * s, 0, 0, &hx, &hy);
-    r3_ui_counter(&ui, &body_icon, hx, hy, R3_UI_LEFT, "%d", bodies);
-    r3_ui_counter(&ui, &voice_icon, hx + hud_w, hy, R3_UI_RIGHT, "%d heard, %d virtual", playing, virtual_count);
+    ui3_anchor(&ui, UI3_TOP_CENTER, hud_w, line + 8 * s, 0, 0, &hx, &hy);
+    ui3_counter(&ui, &body_icon, hx, hy, UI3_LEFT, "%d", bodies);
+    ui3_counter(&ui, &voice_icon, hx + hud_w, hy, UI3_RIGHT, "%d heard, %d virtual", playing, virtual_count);
     int most = voice_limits[settings.limit] ? voice_limits[settings.limit] : 24;
-    r3_ui_bar(&ui, "voices", hx, hy + line + 3 * s, hud_w, 4 * s, (float)playing / (float)most, r3_rgb565(255, 180, 70));
-    r3_ui_notices(&ui, R3_UI_TOP_CENTER, 0, line + 14 * s, 130 * s);
+    ui3_bar(&ui, "voices", hx, hy + line + 3 * s, hud_w, 4 * s, (float)playing / (float)most, r3_rgb565(255, 180, 70));
+    ui3_notices(&ui, UI3_TOP_CENTER, 0, line + 14 * s, 130 * s);
 
     /* the keys at the bottom: all of them if they fit, else the first six */
-    static const r3_ui_hint hints[11] = {
+    static const ui3_hint hints[11] = {
         { NULL, "RMB+WASD", "fly" }, { NULL, "LMB", "drag" }, { NULL, "Space", "shoot" }, { NULL, "R", "rain" },
         { NULL, "T", "tour" }, { NULL, "F1", "panels" }, { NULL, "B", "swing" }, { NULL, "Arrows", "drive" },
         { NULL, "1-6", "sound" }, { NULL, "L", "limit" }, { NULL, "M", "menu sounds" } };
     int shown = 0, room = width - 2 * margin, used = 0;
     for (int i = 0; i < 11; i++) {
-        used += r3_ui_text_width(&ui, hints[i].key) + r3_ui_text_width(&ui, hints[i].text) + (i ? 18 : 6) * s;
+        used += ui3_text_width(&ui, hints[i].key) + ui3_text_width(&ui, hints[i].text) + (i ? 18 : 6) * s;
         if (used <= room && (i + 1 == 6 || i + 1 == 11)) shown = i + 1;
     }
-    r3_ui_hints(&ui, hints, shown, R3_UI_BOTTOM_CENTER, 0, 0);
-    r3_ui_end(&ui);
+    ui3_hints(&ui, hints, shown, UI3_BOTTOM_CENTER, 0, 0);
+    ui3_end(&ui);
     menu_sounds(dt);
 }
 

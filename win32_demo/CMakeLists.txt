@@ -9,10 +9,11 @@ cmake_minimum_required(VERSION 3.16)
 #
 # A3DSR_ROOT points at the engine; by default the folder above this one.
 #
-# The showcase is drawn by R3DSR and simulated by P3DSR, which CMake downloads from GitHub the first time it
-# configures (the commits below, checked against their hashes), so the first configure needs the internet. To build
-# it from copies you already have instead:
+# The showcase is drawn by R3DSR with UI3DSR's panels and simulated by P3DSR, which CMake downloads from GitHub the
+# first time it configures (the commits below, checked against their hashes), so the first configure needs the
+# internet. To build it from copies you already have instead:
 #   -DFETCHCONTENT_SOURCE_DIR_R3DSR=path/to/r3dsr -DFETCHCONTENT_SOURCE_DIR_P3DSR=path/to/p3dsr
+#   -DFETCHCONTENT_SOURCE_DIR_UI3DSR=path/to/ui3dsr
 # To leave it out (and download nothing): -DA3DSR_BUILD_SHOWCASE=OFF
 
 project(A3DSR_Win32Demo LANGUAGES C)
@@ -22,8 +23,10 @@ if(NOT WIN32)
 endif()
 
 option(A3DSR_BUILD_SHOWCASE "Build a3dsr_showcase, the 3D scene drawn by R3DSR and simulated by P3DSR" ON)
-set(A3DSR_R3DSR_COMMIT b91d3868c0adc4da573b10b80663fe3ac9be652b)
-set(A3DSR_R3DSR_SHA256 5b90581fc8131233a9a2fe6fb7109b717952e0fa02ba99bef2f52aff3ee30d78)
+set(A3DSR_R3DSR_COMMIT fb383421f34276f82047bfb6e944031de4cd2595)
+set(A3DSR_R3DSR_SHA256 cf366954aaa71d718d852d77e52fd202c91d236613c65426529443649a3ee5ab)
+set(A3DSR_UI3DSR_COMMIT e613674fc2e3c938e916195806e53027f7bc4917)
+set(A3DSR_UI3DSR_SHA256 3b8d73ea684ab248d5aefbd2365cd751e035950af7aab7138659cf5c10d7264b)
 set(A3DSR_P3DSR_COMMIT 8704b4b245a1bb0d799fdcab41afaf675c8eeea6)
 set(A3DSR_P3DSR_SHA256 3d3be4bbdd68075b78683b3f6dd7c69aa5424e07887e0adb1bc47193cf256853)
 
@@ -56,10 +59,15 @@ if(A3DSR_BUILD_SHOWCASE)
         URL https://github.com/Papaiart/p3dsr/archive/${A3DSR_P3DSR_COMMIT}.zip
         URL_HASH SHA256=${A3DSR_P3DSR_SHA256}
     )
-    FetchContent_MakeAvailable(r3dsr p3dsr) # as subprojects both build only their libraries
+    FetchContent_Declare(ui3dsr
+        URL https://github.com/Papaiart/ui3dsr/archive/${A3DSR_UI3DSR_COMMIT}.zip
+        URL_HASH SHA256=${A3DSR_UI3DSR_SHA256}
+    )
+    FetchContent_MakeAvailable(r3dsr p3dsr ui3dsr) # as subprojects all build only their libraries; UI3DSR after
+                                                   # R3DSR, for its R3DSR backend
 
     add_executable(a3dsr_showcase WIN32 showcase.c)
-    target_link_libraries(a3dsr_showcase PRIVATE a3dsr::wav r3dsr::r3dsr p3dsr::p3dsr
+    target_link_libraries(a3dsr_showcase PRIVATE a3dsr::wav r3dsr::r3dsr ui3dsr::r3dsr p3dsr::p3dsr
         user32 gdi32 winmm ole32 dwmapi)
     target_include_directories(a3dsr_showcase PRIVATE ${A3DSR_ROOT} ${r3dsr_SOURCE_DIR}/support) # snapshot, BMP
     a3dsr_demo_warnings(a3dsr_showcase)
