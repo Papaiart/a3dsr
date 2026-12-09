@@ -82,8 +82,8 @@ build/Release/a3dsr_flyby -wall build/wall.wav       # behind a wall in the midd
 build/Release/a3dsr_flyby -reverb build/hall.wav     # through a large hall: far away it is mostly reverb
 ```
 
-The Windows demos are a separate project that uses the engine from the outside (the first configure downloads R3DSR
-and P3DSR for the showcase, see [win32_demo/README.md](win32_demo/README.md)):
+The Windows demos are a separate project that uses the engine from the outside (the first configure downloads R3DSR,
+UI3DSR and P3DSR for the showcase, see [win32_demo/README.md](win32_demo/README.md)):
 
 ```bash
 cmake -S win32_demo -B win32_demo/build

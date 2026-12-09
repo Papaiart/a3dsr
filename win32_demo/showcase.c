@@ -3,8 +3,8 @@
  * Copyright (c) 2026 PapaiArt. SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 OR LicenseRef-PapaiArt-Commercial (see LICENSE, COMMERCIAL.md)
  */
 /*
- * A3DSR showcase: a small world in which every sound is mixed by A3DSR, drawn by R3DSR and simulated by P3DSR (both
- * downloaded by CMake). The listener is the camera. In the world:
+ * A3DSR showcase: a small world in which every sound is mixed by A3DSR, drawn by R3DSR with UI3DSR's panels and
+ * simulated by P3DSR (all three downloaded by CMake). The listener is the camera. In the world:
  *   - a car lapping an oval on ray cast wheels: its engine follows the wheels' spin, its tyres scrub when they really slide,
  *     and both shift with Doppler as it goes by
  *   - a quadcopter drone (four propellers) flying a figure of eight at up to 24 m/s, over your head: Doppler at
@@ -18,7 +18,7 @@
  *   - balls you shoot whistle as they fly
  * Head cues (interaural delay and head shadow) for headphones, or equal-power panning for speakers; air absorption.
  * No background music: the radio is heard only round the hall. Every sound is synthesized at start.
- * The panels sound: R3DSR's UI reports what happened in each frame (the mouse came onto a widget, a press, a change,
+ * The panels sound: the UI (UI3DSR) reports what happened in each frame (the mouse came onto a widget, a press, a change,
  * back, an action that did nothing) and the menu's own two voices play a tick, a click or a knock for it. A HUD at
  * the top counts the bodies and the voices, with a bar of the voices heard whose trail shows what the limit has just
  * silenced; notices say what a key switched; the keys are hinted at the bottom.

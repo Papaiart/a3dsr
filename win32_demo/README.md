@@ -56,22 +56,23 @@ the Doppler pitch, how many chirps were heard, and draws what the window would s
 
 ## The showcase
 
-A small world drawn by [R3DSR](https://github.com/Papaiart/r3dsr) and simulated by
+A small world drawn by [R3DSR](https://github.com/Papaiart/r3dsr), with panels by
+[UI3DSR](https://github.com/Papaiart/ui3dsr), and simulated by
 [P3DSR](https://github.com/Papaiart/p3dsr), in which every sound is mixed by A3DSR, live, with the camera as the
 listener. There is no background music: the radio is heard only round the hall (it falls silent 28 m away, and
 every sound's reverb fades with its distance). The radio plays a synthesized arpeggio; like every other sound it is
 made when the program starts.
 
 ```bash
-cmake -S win32_demo -B win32_demo/build          # the first time downloads R3DSR and P3DSR from GitHub
+cmake -S win32_demo -B win32_demo/build          # the first time downloads R3DSR, UI3DSR and P3DSR from GitHub
 cmake --build win32_demo/build --config Release
 win32_demo/build/Release/a3dsr_showcase.exe [-waveout]
 ```
 
-CMake downloads both at the commits `CMakeLists.txt` names, checked against their SHA-256, so the first configure
-needs the internet. To build from copies you already have, add
-`-DFETCHCONTENT_SOURCE_DIR_R3DSR=path/to/r3dsr -DFETCHCONTENT_SOURCE_DIR_P3DSR=path/to/p3dsr`; to leave the
-showcase out, `-DA3DSR_BUILD_SHOWCASE=OFF`.
+CMake downloads all three at the commits `CMakeLists.txt` names, checked against their SHA-256, so the first
+configure needs the internet. To build from copies you already have, add
+`-DFETCHCONTENT_SOURCE_DIR_R3DSR=path/to/r3dsr -DFETCHCONTENT_SOURCE_DIR_UI3DSR=path/to/ui3dsr
+-DFETCHCONTENT_SOURCE_DIR_P3DSR=path/to/p3dsr`; to leave the showcase out, `-DA3DSR_BUILD_SHOWCASE=OFF`.
 
 It opens with a tour of 82 s, with captions, which plays again and again until a key or the mouse takes over (T plays
 it again). It shows:
@@ -98,8 +99,9 @@ output level. At the top in the middle, a HUD counts the bodies and the voices, 
 the limit, whose pale trail shows for a moment what the limit has just silenced; under it a notice for each setting a
 key or the panels switch. The keys are hinted at the bottom (all of them if the window is wide enough).
 
-**The menu sounds.** The panels are R3DSR's UI, which reports what happened in each frame: the mouse came onto a
-widget, a button was pressed, a checkbox or the slider changed, an action did nothing. Two sources of the
+**The menu sounds.** The panels are [UI3DSR](https://github.com/Papaiart/ui3dsr)'s, drawn over R3DSR's picture;
+the UI reports what happened in each frame: the mouse came onto a widget, a button was pressed, a checkbox or the
+slider changed, an action did nothing. Two sources of the
 showcase's own, relative to the listener with no distance attenuation and no reverb, play a tick, a click, a
 falling note (back) or a dull knock for the weightiest of them, ticks and clicks no closer than 50 ms. The widgets
 fade as the mouse goes over them and notices slide in (the UI's animations, which the showcase turns on).
