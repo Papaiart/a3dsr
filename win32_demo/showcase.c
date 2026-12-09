@@ -18,6 +18,10 @@
  *   - balls you shoot whistle as they fly
  * Head cues (interaural delay and head shadow) for headphones, or equal-power panning for speakers; air absorption.
  * No background music: the radio is heard only round the hall. Every sound is synthesized at start.
+ * The panels sound: R3DSR's UI reports what happened in each frame (the mouse came onto a widget, a press, a change,
+ * back, an action that did nothing) and the menu's own two voices play a tick, a click or a knock for it. A HUD at
+ * the top counts the bodies and the voices, with a bar of the voices heard whose trail shows what the limit has just
+ * silenced; notices say what a key switched; the keys are hinted at the bottom.
  *
  * It opens with a tour of about 80 s; any key or mouse button takes over, T plays it again.
  *
@@ -30,7 +34,7 @@
  * Controls: right mouse + WASD/QE fly (Shift faster), left mouse drag a body, Space shoot a whistling ball, R a rain
  * of 40 bodies, B swing the wrecking ball, arrows drive the car (C gives it back to the autopilot), F follow it,
  * 1 headphones / speakers, 2 Doppler, 3 occlusion, 4 reverb, 5 air absorption, 6 radio, L voice limit,
- * G sound markers, T tour, X reset, P pause, F1 panels, Esc quit.
+ * G sound markers, M menu sounds, T tour, X reset, P pause, F1 panels, Esc quit.
  *
  * Threads: as in the other demo, the window's thread fills the sources and the listener into the back slot of a
  * triple buffer (a3dsr_snapshot.h) and publishes it each frame; the audio thread (WASAPI, or waveOut) takes the
@@ -66,12 +70,14 @@
 #define MAX_BODIES 700
 #define WHISTLES 4
 #define IMPACTS 48
+#define UI_VOICES 2 /* the menu's: a click may start before the last has ended */
 #define MASTER_GAIN 2.0f /* the volume slider's 1 */
 
-/* the sources: the radio, the fountain, the drone, the car's engine and tyres, the whistling balls, and
-   a pool of impacts taken in turn */
+/* the sources: the radio, the fountain, the drone, the car's engine and tyres, the menu's two, the whistling
+   balls, and a pool of impacts taken in turn */
 enum {
-    SRC_RADIO, SRC_FOUNTAIN, SRC_DRONE, SRC_ENGINE, SRC_TYRES, SRC_WHISTLE,
+    SRC_RADIO, SRC_FOUNTAIN, SRC_DRONE, SRC_ENGINE, SRC_TYRES, SRC_UI,
+    SRC_WHISTLE = SRC_UI + UI_VOICES,
     SRC_IMPACT = SRC_WHISTLE + WHISTLES,
     SOURCE_COUNT = SRC_IMPACT + IMPACTS
 };
@@ -299,6 +305,31 @@ static void make_impacts(void)
     buf_impact[MAT_CRASH] = make_buffer(crash_samples, CRASH_FRAMES, 1);
 }
 
+/* the menu's sounds, short and dry: a tick when the mouse comes onto a widget, a click for a press or a change, a
+   falling note for going back, a dull knock for what could not be done */
+enum { UI_TICK, UI_CLICK, UI_BACK, UI_KNOCK, UI_SOUNDS };
+#define UI_FRAMES (RATE / 8)
+static int16_t ui_samples[UI_SOUNDS][UI_FRAMES];
+static a3_buffer buf_ui[UI_SOUNDS];
+
+static void make_ui_sounds(void)
+{
+    static const float length[UI_SOUNDS] = { 0.025f, 0.06f, 0.11f, 0.09f }, level[UI_SOUNDS] = { 0.2f, 0.45f, 0.4f, 0.45f };
+    for (int k = 0; k < UI_SOUNDS; k++) {
+        int n = (int)(length[k] * RATE);
+        float phase = 0.0f;
+        for (int i = 0; i < n; i++) {
+            float t = (float)i / RATE;
+            float f = k == UI_TICK ? 2600.0f : k == UI_CLICK ? 1100.0f : k == UI_BACK ? 760.0f - 3000.0f * t : 170.0f;
+            phase += 2.0f * PI * f / RATE;
+            float v = sinf(phase) + (k == UI_CLICK ? 0.4f * sinf(2.0f * phase) : k == UI_KNOCK ? 0.5f * sinf(3.0f * phase) : 0.0f);
+            work[i] = v * expf(-t / (0.3f * length[k])) * fminf(t / 0.001f, 1.0f) * fminf((float)(n - i) / (RATE / 500), 1.0f);
+        }
+        finish(ui_samples[k], work, n, level[k]);
+        buf_ui[k] = make_buffer(ui_samples[k], n, 1);
+    }
+}
+
 static const float radio_gain = 0.7f;
 
 static void make_sounds(void)
@@ -307,6 +338,7 @@ static void make_sounds(void)
     make_fountain();
     make_loops();
     make_impacts();
+    make_ui_sounds();
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -988,9 +1020,9 @@ static const p3_vec3 fountain_spot = { 0.0f, 1.2f, 0.0f };
 
 static struct {
     int show_panel, paused, shadows, headphones, doppler, occlusion, reverb, air, radio, markers, autopilot,
-        follow, vsync, limit;
+        follow, vsync, limit, menu_sounds;
     float volume;
-} settings = { 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1.0f };
+} settings = { 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1.0f };
 static const int voice_limits[3] = { 16, 6, 0 };
 
 static struct { float s; } pilot;
@@ -1501,6 +1533,8 @@ static void set_resolution(int index)
     r3_init(&ctx, width, height, color_buffer, depth_buffer, stencil_buffer, scratch, scratch_capacity);
     int scale = height / 300;
     r3_ui_init(&ui, &ctx, scale < 1 ? 1 : scale);
+    ui.safe_percent = 1;        /* the HUD near the edges: this is a window, not a TV */
+    ui.style.animations = 1;    /* widgets fade as the mouse goes over them, notices slide in */
 }
 
 static p3_vec3 camera_forward(void)
@@ -1624,6 +1658,15 @@ static void sound_defaults(void)
         s->priority = 2.0f;
         s->reverb_send = 0.2f;
     }
+    for (int k = 0; k < UI_VOICES; k++) { /* the menu's: in the head, dry, never dropped by the limit */
+        s = &sound.sources[SRC_UI + k];
+        s->relative = 1;
+        s->position = a3_vec3_make(0.0f, 0.0f, -1.0f);
+        s->distance_model = A3_DISTANCE_NONE;
+        s->reverb_send = 0.0f;
+        s->priority = 20.0f;
+        s->gain = 0.6f;
+    }
     sound.listener.forward = a3_vec3_make(0.0f, 0.0f, -1.0f);
     sound.listener.up = a3_vec3_make(0.0f, 1.0f, 0.0f);
     sound.listener.head_radius = 0.0875f;
@@ -1640,8 +1683,7 @@ static void play(int i, int on)
 /* The radio goes on and off the way a radio does: off, it plays on silently (gain 0, which the voice limit counts
    as nothing), so on again it comes in where the song has got to; it fades in and out over a quarter of a second.
    Key 6, the panel's checkbox or a click on the radio itself switch it; a notice says which it is now. */
-static float radio_level = 1.0f, radio_notice;
-static int radio_was = 1;
+static float radio_level = 1.0f;
 
 /* dt: since the last call (for smoothing; the listener's velocity is how far the camera moved) */
 static void update_sound(float dt)
@@ -1660,8 +1702,6 @@ static void update_sound(float dt)
     l->gain = MASTER_GAIN * settings.volume;
 
     p3_vec3 p, v;
-    if (settings.radio != radio_was) { radio_was = settings.radio; radio_notice = 1.5f; }
-    radio_notice = p3_maxf(radio_notice - dt, 0.0f);
     radio_level = dt > 0.0f ? p3_clampf(radio_level + (settings.radio ? dt : -dt) / 0.25f, 0.0f, 1.0f) : (float)settings.radio;
     play(SRC_RADIO, 1); /* off is silent, not stopped */
     sound.sources[SRC_RADIO].gain = radio_gain * radio_level;
@@ -2131,21 +2171,49 @@ static void tour_camera(float t, float dt)
     camera_look_at(eye, look);
 }
 
-/* "Radio: on" or "off" at the top for a moment after it is switched (between r3_ui_begin and r3_ui_end) */
-static void draw_radio_notice(void)
+/* a notice for every setting that changed, by key or in the panels (call it before r3_ui_begin) */
+static void notify_changes(void)
 {
-    if (radio_notice <= 0.0f) return;
-    int scale = ui.scale, big = 2 * scale;
-    const char *text = settings.radio ? "Radio: on" : "Radio: off";
-    ui.scale = big;
-    int w = r3_ui_text_width(&ui, text), h = r3_ui_line_height(&ui), x = (width - w) / 2, y = height / 10 + 10 * scale;
-    r3_fill_rect(&ctx, x - 6 * scale, y - 4 * scale, w + 12 * scale, h + 8 * scale, r3_rgb565(16, 20, 30), 190);
-    r3_ui_text(&ui, x, y, settings.radio ? r3_rgb565(255, 214, 140) : r3_rgb565(150, 156, 170), "%s", text);
-    ui.scale = scale;
+    static int last[9], known;
+    const int now[9] = { settings.headphones, settings.doppler, settings.occlusion, settings.reverb, settings.air,
+                         settings.radio, settings.limit, settings.paused, settings.menu_sounds };
+    static const char *const names[9] = { "", "Doppler", "Occlusion", "Reverb", "Air absorption", "Radio", "", "Paused",
+                                          "Menu sounds" };
+    for (int i = 0; i < 9 && known; i++) {
+        if (now[i] == last[i]) continue;
+        if (i == 0) r3_ui_notify(&ui, now[i] ? "Headphones: head cues" : "Speakers: panning");
+        else if (i == 6 && voice_limits[now[i]]) r3_ui_notify(&ui, "Voice limit: %d", voice_limits[now[i]]);
+        else if (i == 6) r3_ui_notify(&ui, "No voice limit");
+        else r3_ui_notify(&ui, "%s: %s", names[i], now[i] ? "on" : "off");
+    }
+    memcpy(last, now, sizeof last);
+    known = 1;
+}
+
+/* the menu's sound for what the UI did this frame: one, the weightiest, on the next of its voices; ticks and
+   clicks no closer than 50 ms, so that a slider dragged does not buzz */
+static float menu_quiet;
+
+static void menu_sounds(float dt)
+{
+    menu_quiet = p3_maxf(menu_quiet - dt, 0.0f);
+    if (!settings.menu_sounds) return;
+    int which = -1;
+    if (r3_ui_event_count(&ui, R3_UI_EVENT_BACK)) which = UI_BACK;
+    else if (r3_ui_event_count(&ui, R3_UI_EVENT_BLOCKED)) which = UI_KNOCK;
+    else if (r3_ui_event_count(&ui, R3_UI_EVENT_PRESS) || r3_ui_event_count(&ui, R3_UI_EVENT_CHANGE)) which = UI_CLICK;
+    else if (r3_ui_event_count(&ui, R3_UI_EVENT_HOVER) || r3_ui_event_count(&ui, R3_UI_EVENT_FOCUS)) which = UI_TICK;
+    if (which < 0 || ((which == UI_TICK || which == UI_CLICK) && menu_quiet > 0.0f)) return;
+    static int next;
+    a3_source *src = &sound.sources[SRC_UI + next];
+    next = (next + 1) % UI_VOICES;
+    src->buffer = &buf_ui[which];
+    src->play_count = ++play_counter; /* from the start, even if it was playing */
+    menu_quiet = 0.05f;
 }
 
 /* black bars, the caption typed in and out, the voices and the radar, and fades at the ends */
-static void tour_overlay(float t)
+static void tour_overlay(float t, float dt)
 {
     int bar = height / 10, s = ui.scale;
     r3_fill_rect(&ctx, 0, 0, width, bar, 0, 255);
@@ -2157,7 +2225,10 @@ static void tour_overlay(float t)
 
     r3_ui_input none;
     memset(&none, 0, sizeof none);
+    none.pointer_x = none.pointer_y = -1;
+    none.dt = dt;
     int scale = ui.scale;
+    notify_changes();
     r3_ui_begin(&ui, &none);
     int playing, virtual_count, active;
     voice_counts(&playing, &virtual_count, &active);
@@ -2180,7 +2251,7 @@ static void tour_overlay(float t)
         r3_ui_text(&ui, x + fine, y + title_h + 3 * fine, r3_rgb565(215, 222, 235), "%.*s", n, c->subtitle);
     }
     ui.scale = scale;
-    draw_radio_notice();
+    r3_ui_notices(&ui, R3_UI_TOP_CENTER, 0, bar + 4 * s, 130 * s); /* under the black bar */
     r3_ui_end(&ui);
     float black = p3_maxf(1.0f - between(t, 0.0f, 1.4f), between(t, TOUR_LENGTH - 1.8f, TOUR_LENGTH - 0.2f));
     if (black > 0.0f) r3_fill_rect(&ctx, 0, 0, width, height, 0, (uint8_t)(255.0f * black));
@@ -2296,7 +2367,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         if (wp < 256) key_held[wp] = 1;
         if (repeat) break;
         if (wp == VK_RETURN) ui_input.pressed |= R3_UI_NAV_CONFIRM; /* the arrows drive the car */
-        if (tour.active && wp != VK_ESCAPE && wp != 'P' && wp != 'T' && !(wp >= '1' && wp <= '6') && wp != 'L' && wp != 'G')
+        if (tour.active && wp != VK_ESCAPE && wp != 'P' && wp != 'T' && !(wp >= '1' && wp <= '6') && wp != 'L' && wp != 'G' &&
+            wp != 'M')
             tour_stop(); /* yours now */
         switch (wp) {
         case VK_ESCAPE: running = 0; break;
@@ -2314,6 +2386,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         case '6': settings.radio = !settings.radio; break;
         case 'L': cycle_limit(); break;
         case 'G': settings.markers = !settings.markers; break;
+        case 'M': settings.menu_sounds = !settings.menu_sounds; break;
         case 'T': tour_start(); break;
         case 'X': reset_world(); break;
         case 'P': settings.paused = !settings.paused; break;
@@ -2429,14 +2502,39 @@ static void drag(float dt)
     held->angular_velocity = p3_scale(held->angular_velocity, 0.95f);
 }
 
-static void draw_ui(double render_ms, double fps)
+/* the HUD's icons, 8 x 8: a body and a loudspeaker */
+static uint16_t icon_texels[16 * 8];
+static uint8_t icon_alpha[16 * 8];
+static r3_texture icon_texture;
+static const r3_ui_picture body_icon = { &icon_texture, 0, 0, 8, 8 }, voice_icon = { &icon_texture, 8, 0, 8, 8 };
+
+static void make_icons(void)
+{
+    static const char *const art[8] = { "..####.....#....", ".#o####...##..#.", "#oo#########.#.#", "#o##########.#.#",
+                                        "############.#.#", "############.#.#", ".######...##..#.", "..####.....#...." };
+    for (int v = 0; v < 8; v++)
+        for (int u = 0; u < 16; u++) {
+            char c = art[v][u]; /* # the colour, o a highlight, . nothing */
+            icon_texels[v * 16 + u] = c == 'o' ? r3_rgb565(230, 240, 255) : u < 8 ? r3_rgb565(110, 170, 255) : r3_rgb565(255, 190, 90);
+            icon_alpha[v * 16 + u] = c == '.' ? 0 : 255;
+        }
+    icon_texture.texels = icon_texels;
+    icon_texture.alpha = icon_alpha;
+    icon_texture.width_bits = 4;
+    icon_texture.height_bits = 3;
+}
+
+static void draw_ui(double render_ms, double fps, float dt)
 {
     r3_ui_input in = ui_input;
     in.pointer_x = looking ? -1 : mouse_x;
     in.pointer_y = looking ? -1 : mouse_y;
     in.pointer_down = mouse_down && !held;
     in.held = key_held[VK_RETURN] ? R3_UI_NAV_CONFIRM : 0;
+    in.dt = dt;
     memset(&ui_input, 0, sizeof ui_input);
+    if (!icon_texture.texels) make_icons();
+    notify_changes();
     r3_ui_begin(&ui, &in);
     int s = ui.scale, line = r3_ui_line_height(&ui), margin = 4 * s, panel_width = 160 * s;
     int playing, virtual_count, active;
@@ -2457,6 +2555,7 @@ static void draw_ui(double render_ms, double fps)
         r3_ui_checkbox(&ui, "Air absorption (5)", &settings.air);
         r3_ui_checkbox(&ui, "Radio (6)", &settings.radio);
         r3_ui_checkbox(&ui, "Sound markers (G)", &settings.markers);
+        r3_ui_checkbox(&ui, "Menu sounds (M)", &settings.menu_sounds);
         snprintf(label, sizeof label, voice_limits[settings.limit] ? "Voice limit %d (L)" : "No voice limit (L)",
                  voice_limits[settings.limit]);
         if (r3_ui_button(&ui, label)) cycle_limit();
@@ -2485,11 +2584,34 @@ static void draw_ui(double render_ms, double fps)
     draw_radar(width - radar - margin, height - radar - line - 8 * s, radar);
     draw_meters(margin, height - line - 18 * s, 120 * s);
     draw_voice_strip(margin + 126 * s, height - line - 18 * s);
-    const char *help = "RMB+WASD fly  LMB drag  Space shoot  R rain  B swing  arrows drive  1-5 sound  6 radio  L limit  T tour  F1 panels";
-    if (r3_ui_text_width(&ui, help) + 12 * s <= width)
-        r3_ui_text(&ui, 6 * s, height - line - 4 * s, r3_rgb565(40, 50, 70), "%s", help);
-    draw_radio_notice();
+
+    /* the HUD at the top in the middle: the bodies, the voices, and a bar of those heard against the limit, whose
+       trail shows what the limit has just silenced; the notices under it */
+    int bodies = 0, capacity = p3_world_body_capacity(world), hud_w = 150 * s, hx, hy;
+    for (int i = 0; i < capacity; i++) {
+        p3_body *b = p3_world_body(world, i);
+        bodies += b && b->type == P3_DYNAMIC;
+    }
+    r3_ui_anchor(&ui, R3_UI_TOP_CENTER, hud_w, line + 8 * s, 0, 0, &hx, &hy);
+    r3_ui_counter(&ui, &body_icon, hx, hy, R3_UI_LEFT, "%d", bodies);
+    r3_ui_counter(&ui, &voice_icon, hx + hud_w, hy, R3_UI_RIGHT, "%d heard, %d virtual", playing, virtual_count);
+    int most = voice_limits[settings.limit] ? voice_limits[settings.limit] : 24;
+    r3_ui_bar(&ui, "voices", hx, hy + line + 3 * s, hud_w, 4 * s, (float)playing / (float)most, r3_rgb565(255, 180, 70));
+    r3_ui_notices(&ui, R3_UI_TOP_CENTER, 0, line + 14 * s, 130 * s);
+
+    /* the keys at the bottom: all of them if they fit, else the first six */
+    static const r3_ui_hint hints[11] = {
+        { NULL, "RMB+WASD", "fly" }, { NULL, "LMB", "drag" }, { NULL, "Space", "shoot" }, { NULL, "R", "rain" },
+        { NULL, "T", "tour" }, { NULL, "F1", "panels" }, { NULL, "B", "swing" }, { NULL, "Arrows", "drive" },
+        { NULL, "1-6", "sound" }, { NULL, "L", "limit" }, { NULL, "M", "menu sounds" } };
+    int shown = 0, room = width - 2 * margin, used = 0;
+    for (int i = 0; i < 11; i++) {
+        used += r3_ui_text_width(&ui, hints[i].key) + r3_ui_text_width(&ui, hints[i].text) + (i ? 18 : 6) * s;
+        if (used <= room && (i + 1 == 6 || i + 1 == 11)) shown = i + 1;
+    }
+    r3_ui_hints(&ui, hints, shown, R3_UI_BOTTOM_CENTER, 0, 0);
     r3_ui_end(&ui);
+    menu_sounds(dt);
 }
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -2546,7 +2668,7 @@ static int offline(int fps, int all, int small_frames)
         mix_s16(audio + (size_t)i * per_frame * 2, per_frame);
         take_report();
         render();
-        tour_overlay(t);
+        tour_overlay(t, 1.0f / (float)fps);
         /* what the report says */
         int playing, virtual_count, active;
         voice_counts(&playing, &virtual_count, &active);
@@ -2704,8 +2826,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
         double begin = now_seconds();
         render();
         render_ms = render_ms * 0.9 + (now_seconds() - begin) * 1000.0 * 0.1;
-        if (tour.active) tour_overlay((float)tour.step * FIXED_DT + (float)accumulator);
-        else draw_ui(render_ms, fps);
+        if (tour.active) tour_overlay((float)tour.step * FIXED_DT + (float)accumulator, dt);
+        else draw_ui(render_ms, fps, dt);
 
         HDC dc = GetDC(window);
         present(dc);

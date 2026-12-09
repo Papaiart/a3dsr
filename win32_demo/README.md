@@ -94,7 +94,15 @@ the body's size, the loudness from the speed of the impact and the body's mass.
 **On screen.** A glow over each continuous sound and a ring where each impact was, warm while heard, grey while
 virtual, bluer the more a wall is in the way. The radar (bottom right) shows every voice that plays round you, the
 way you look up the screen; the row of squares at the bottom counts the voices heard and virtual; the bars are the
-output level.
+output level. At the top in the middle, a HUD counts the bodies and the voices, over a bar of the voices heard against
+the limit, whose pale trail shows for a moment what the limit has just silenced; under it a notice for each setting a
+key or the panels switch. The keys are hinted at the bottom (all of them if the window is wide enough).
+
+**The menu sounds.** The panels are R3DSR's UI, which reports what happened in each frame: the mouse came onto a
+widget, a button was pressed, a checkbox or the slider changed, an action did nothing. Two sources of the
+showcase's own, relative to the listener with no distance attenuation and no reverb, play a tick, a click, a
+falling note (back) or a dull knock for the weightiest of them, ticks and clicks no closer than 50 ms. The widgets
+fade as the mouse goes over them and notices slide in (the UI's animations, which the showcase turns on).
 
 | Key | What |
 |---|---|
@@ -109,6 +117,7 @@ output level.
 | 6 | the radio on or off (also its checkbox in the F1 panel, or a click on it): off, it plays on silently, so on again it comes in where the song has got to |
 | L | voice limit: 16, 6 or none |
 | G | the sound markers |
+| M | the menu sounds |
 | T, X, P | the tour, reset, pause |
 | F1 | the panels, with all of the above and the volume |
 
