@@ -9,6 +9,9 @@ project(A3DSR
 # A3DSR builds on its own (libraries, examples, tests) or as a subdirectory of an application,
 # e.g. a git submodule: add_subdirectory(a3dsr), then link a3dsr::a3dsr (and a3dsr::wav for the loader).
 
+if(CMAKE_VERSION VERSION_LESS 3.21) # PROJECT_IS_TOP_LEVEL came with 3.21
+    string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}" PROJECT_IS_TOP_LEVEL)
+endif()
 option(A3DSR_BUILD_TESTS "Build the test programs and register them with CTest" ${PROJECT_IS_TOP_LEVEL})
 option(A3DSR_BUILD_EXAMPLES "Build the examples: a flyby rendered to a WAV file and a benchmark" ${PROJECT_IS_TOP_LEVEL})
 option(A3DSR_SANITIZE "Build everything with AddressSanitizer and UndefinedBehaviorSanitizer (GCC, Clang)" OFF)
